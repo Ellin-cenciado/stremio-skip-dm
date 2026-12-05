@@ -3,7 +3,6 @@ node_modules/
 .cache/
 android-tv/.cache/
 android-tv/out/
-*.apk
 *.apkm
 *.xapk
 *.apks
