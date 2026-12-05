@@ -1,0 +1,138 @@
+name: Publish Android TV APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android-tv-release.yml"
+      - "build/*.apk"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-tv-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Locate APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK="$(find build -maxdepth 1 -type f -name 'Stremio-Morphe-*.apk' | head -1)"
+          if [ -z "$APK" ]; then
+            echo "No build/Stremio-Morphe-*.apk found" >&2
+            exit 1
+          fi
+          NAME="$(basename "$APK")"
+          SHA="$(sha256sum "$APK" | awk '{print $1}')"
+          {
+            echo "path=$APK"
+            echo "name=$NAME"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "APK: $APK ($NAME)"
+          echo "SHA-256: $SHA"
+
+      - name: Check for existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.10.4-morphe >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release v1.10.4-morphe already exists; skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify APK
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          APK="${{ steps.apk.outputs.path }}"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AAPT="$(find "$SDK/build-tools" -maxdepth 2 -type f -name aapt 2>/dev/null | sort -V | tail -1 || true)"
+          APKSIGNER="$(find "$SDK/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -1 || true)"
+
+          if [ -n "$AAPT" ]; then
+            BADGING="$("$AAPT" dump badging "$APK")"
+            PKG="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)"
+            VERSION="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | head -1)"
+            LABEL="$(printf '%s\n' "$BADGING" | sed -n "s/^application-label:'\([^']*\)'.*/\1/p" | head -1)"
+            ABI="$(printf '%s\n' "$BADGING" | sed -n "s/^native-code: '\([^']*\)'.*/\1/p" | head -1)"
+            echo "Package: $PKG"
+            echo "Version: $VERSION"
+            echo "Label: $LABEL"
+            echo "ABI: $ABI"
+            if [ "$PKG" != "com.stremio.one.morphe" ]; then
+              echo "Refusing to publish: unexpected package $PKG" >&2
+              exit 1
+            fi
+          else
+            echo "aapt not found; skipping package verification"
+          fi
+
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+          else
+            echo "apksigner not found; skipping signature verification"
+          fi
+
+      - name: Write release notes
+        if: steps.check.outputs.exists == 'false'
+        env:
+          APK_NAME: ${{ steps.apk.outputs.name }}
+          APK_SHA: ${{ steps.apk.outputs.sha }}
+        run: |
+          cat > RELEASE_NOTES.md <<'EOF'
+          Prebuilt **Stremio Morphe** for Android TV.
+
+          - Stremio TV base: **1.10.4**
+          - ABI: **armeabi-v7a**
+          - Package: `com.stremio.one.morphe` (side-by-side)
+          - Label: **Stremio Morphe**
+          - Patches: Intro Skip, Mod settings, Mod settings manifest, Side-by-side install
+          - Asset SHA-256: `__SHA__`
+
+          ### Install
+
+          ```bash
+          adb install -r __APK__
+          ```
+
+          Or copy the APK to the TV and allow installs from unknown sources.
+
+          After installing:
+          1. Open **Stremio Morphe** and sign in.
+          2. Add your addons again; the side-by-side package has separate app data.
+          3. Stremio Settings -> **Mod settings** (top row, or MENU on the remote).
+          4. Enable **Intro Skip** and choose Manual or Auto.
+
+          The official Stremio app is untouched. This is signed with the same
+          shared Stremio Morphe key as the local build, so it can update an
+          existing Stremio Morphe installation.
+
+          Not affiliated with Stremio. Patch source: GPLv3
+          (tikkamasalla/stremio-morphe-patches). Use at your own risk.
+          EOF
+          sed -i "s|__SHA__|${APK_SHA}|g; s|__APK__|${APK_NAME}|g" RELEASE_NOTES.md
+
+      - name: Publish release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "v1.10.4-morphe" "${{ steps.apk.outputs.path }}" \
+            --title "Stremio Morphe 1.10.4 — Android TV (armeabi-v7a)" \
+            --notes-file RELEASE_NOTES.md \
+            --latest
