@@ -1,0 +1,309 @@
+# Stremio Download Manager
+
+A small, self-contained companion for the native Linux Stremio desktop app
+(`/usr/bin/stremio`). It adds a **Download** item to the right-click menu of every
+stream row, downloads the selected stream in the background with progress,
+pause/resume and a local dashboard, and adds **Skip Intro / Recap / Credits**
+buttons driven by community timestamp databases.
+
+The menu item is rendered with Stremio's own context-menu component, so it matches
+the rest of the UI.
+
+![Stremio Download Manager dashboard](docs/dashboard.png)
+
+## What it does
+
+- **Right-click any stream** in Stremio's stream picker and choose **Download**.
+- **Direct / debrid streams** (e.g. Torrentio → TorBox, Real-Debrid, direct MP4/MKV)
+  are downloaded over HTTP with `Range` support, so pause/resume works.
+- **Torrent streams that expose an info hash** are downloaded through Stremio's own
+  streaming server, so Stremio's trackers, DHT, peer search and cache settings are reused.
+- Files are written to `~/Downloads/Stremio` (configurable) and keep the original
+  filename.
+- A local dashboard shows progress, speed, ETA, peers, pause/resume/cancel/retry,
+  open-folder and delete-file actions.
+- A CLI covers the same operations, plus magnet / `.torrent` / direct URL adding.
+- **Skip Intro**, **Skip Recap** and **Skip Credits** buttons appear in the player
+  when the current episode/movie has timestamps in [IntroDB](https://introdb.app),
+  with an [AniSkip](https://aniskip.com) fallback for anime.
+- An **Android TV** build workflow for a patched Stremio APK with a real Skip
+  Intro button; see [android-tv/README.md](android-tv/README.md).
+- Everything is user-local. No root, no npm dependencies, no external torrent client.
+
+## Requirements
+
+- Linux with the **native QtWebEngine build** of Stremio at `/usr/bin/stremio`
+  (the Flatpak/WebKit build is not supported for injection).
+- Node.js **22 or newer** (`/usr/bin/node` is fine). No `npm install` is needed.
+- Stremio must be started through `stremio-dm launch` (or the installed desktop
+  entry) so that the QtWebEngine DevTools bridge is enabled.
+- On Wayland, XWayland must be available. `stremio-dm` launches Stremio through
+  XWayland by default because Stremio's embedded libmpv can render a **white video
+  surface** under a native Qt Wayland context (audio keeps playing, and the picture
+  may flash briefly during a window resize). Use `--qt-platform wayland` to opt out.
+
+## Install
+
+```bash
+cd stremio-download-manager
+./install.sh
+```
+
+This installs:
+
+- `~/.local/bin/stremio-dm` (CLI)
+- `~/.local/share/applications/smartcode-stremio.desktop` — the normal **Stremio**
+  launcher, now pointing at `stremio-dm launch`
+- `~/.local/share/applications/stremio-dm.desktop` — the dashboard
+- `~/.local/share/icons/hicolor/scalable/apps/stremio-dm.svg`
+
+If Stremio is already running, restart it once to enable the bridge:
+
+```bash
+stremio-dm restart --yes
+```
+
+After that, start Stremio from the **Stremio** application launcher as usual.
+The launcher enables a local DevTools port and starts the injector automatically.
+
+> If you normally start Stremio from a custom panel/desktop shortcut, change its
+> command to `stremio-dm launch` (or use the installed **Stremio** entry).
+> Starting `/usr/bin/stremio` directly bypasses the download bridge.
+
+## Usage
+
+1. Open any movie/show in Stremio and wait for the stream list.
+2. **Right-click a stream row**.
+3. Choose **Download**.
+4. Watch it in the dashboard:
+
+```bash
+stremio-dm open
+```
+
+The menu also has **Open Downloads** and, for torrent streams, **Copy magnet link**.
+
+### Skip Intro
+
+Open the player as usual. When the current title/episode has known timestamps, a
+pill button appears in the bottom-right corner:
+
+- **Skip Intro** — seeks to the end of the opening
+- **Skip Recap** — seeks past a “previously on” segment
+- **Skip Credits** — seeks to the end of the credits
+
+It uses:
+
+- **[IntroDB](https://introdb.app)** (`api.introdb.app`) via the IMDb id plus
+  `season`/`episode` (or `is_movie=true`). No API key.
+- **[AniSkip](https://aniskip.com)** as a fallback for anime that has no IntroDB
+  entry. Kitsu → MAL mapping is resolved automatically when needed.
+
+Lookups go through the local injector (IntroDB does not allow
+`app.strem.io` as a browser origin) and are cached for six hours. Nothing is sent
+except the title's IMDb/MAL/Kitsu id, season and episode. Buttons only appear while
+the player is open and the playback position is inside a segment. If a title has no
+timestamps in either database, no button appears.
+
+The current show is a verified example: IntroDB returns
+`intro 01:25.980–02:55.570` and `outro 31:59.440–33:30.432` for
+`tt30971467` S1E1. **Skip Intro** was tested by seeking to 100s and clicking;
+it jumped to 175.827s. **Skip Credits** was tested from 1925s and jumped to
+2009.932s.
+
+### Dashboard
+
+The dashboard is served at <http://127.0.0.1:8790>. It can:
+
+- add magnets, info hashes, `.torrent` files and direct URLs;
+- inspect a torrent and choose individual files;
+- pause, resume, cancel, retry, remove and reveal downloads;
+- change the download folder, concurrency and pinned Stremio server.
+
+### CLI
+
+```bash
+stremio-dm launch                 # start Stremio with the download bridge
+stremio-dm restart --yes          # restart Stremio to enable the bridge
+stremio-dm status                 # daemon + bridge status
+stremio-dm doctor                 # diagnose the install
+
+stremio-dm add 'magnet:?xt=urn:btih:…'
+stremio-dm add ./something.torrent --all
+stremio-dm add https://example.com/video.mp4 --name video.mp4
+stremio-dm list
+stremio-dm pause <id>
+stremio-dm resume <id>
+stremio-dm cancel <id>
+stremio-dm rm <id> --delete-file
+stremio-dm files 'magnet:?xt=urn:btih:…'
+stremio-dm servers
+```
+
+Global options: `--port`, `--server`, `--dir`, `--debug-port`, `--json`, `--out`.
+
+## Android TV (patched Stremio)
+
+A standard Stremio addon cannot add a Skip Intro button or seek the player:
+the addon protocol only supplies catalogs, metadata, streams and subtitles, and
+its `player` resource is receive-only. For Android TV the reliable route is a
+**patched Stremio client**. This repo includes a reproducible Morphe build of
+the official Stremio TV APK with Intro Skip, Mod settings and a side-by-side
+**Stremio Morphe** package.
+
+Tested on Android TV 14 / armv7l with Stremio TV **1.10.4** (armeabi-v7a):
+the official APK is patched to `com.stremio.one.morphe`, installed alongside
+the original app, and launches with IntroDB/AniSkip skip support.
+
+```bash
+cd android-tv
+./patch-stremio.sh /path/to/com.stremio.one-1.10.4-31048580-armeabi-v7a.apk --install
+```
+
+See [android-tv/README.md](android-tv/README.md) for APK acquisition, supported
+versions (1.6.12, 1.10.4, 1.12.0), side-by-side details and the on-TV setup.
+The repo does not include Stremio or patched APKs; the patch bundle is
+downloaded from its upstream GPLv3 project.
+
+## How it works
+
+```
+Stremio (QtWebEngine)
+  └─ right-click handler injected with the DevTools protocol
+       └─ Runtime binding ──► injector (Node)
+                                └─ POST /api/streams/download ──► daemon
+                                                                     ├─ direct/debrid URL: HTTP Range download
+                                                                     └─ infoHash: Stremio streaming server /<ih>/<idx>
+```
+
+- The launcher starts `/usr/bin/stremio` with
+  `QTWEBENGINE_REMOTE_DEBUGGING=127.0.0.1:<port>` and writes the port to
+  `~/.local/state/stremio-dm/debug.json`.
+- `stremio-dm inject` connects to the page through the DevTools protocol,
+  installs the userscript with `Page.addScriptToEvaluateOnNewDocument` and adds a
+  `Runtime.addBinding` bridge. The userscript never needs to make cross-origin HTTP
+  requests: it sends a message over the binding, and the injector forwards it to the
+  daemon.
+- The right-click menu reuses Stremio's own `contextMenu` Angular service, so it
+  looks native and gets the same styling and dismissal behaviour.
+- Stream data is read from the Angular scope (`streamItem.stream`): `url`,
+  `infoHash`, `fileIdx`, `fileMustInclude`, `behaviorHints.filename`, etc.
+- For torrents, the daemon calls the streaming server's
+  `POST /<infoHash>/create`, reads the file list, and downloads
+  `GET /<infoHash>/<fileIdx>` with HTTP Range requests. This reuses Stremio's peer
+  discovery and its configured speed/cache limits.
+- For direct/debrid URLs, the daemon downloads with `fetch`, follows redirects,
+  resumes with `Range` and verifies the final size.
+
+The daemon does **not** call `/:infoHash/remove` automatically: removing an engine
+could interrupt a stream that is currently playing in Stremio. Idle engines are
+cleaned up by Stremio itself.
+
+## Files and paths
+
+| Path | Purpose |
+| --- | --- |
+| `~/.config/stremio-dm/config.json` | settings |
+| `~/.local/state/stremio-dm/state.json` | download queue |
+| `~/.local/state/stremio-dm/daemon.log` | daemon log |
+| `~/.local/state/stremio-dm/injector.log` | injector log |
+| `~/.local/state/stremio-dm/torrents/` | uploaded `.torrent` files |
+| `~/Downloads/Stremio/` | default download folder |
+
+## Troubleshooting
+
+```bash
+stremio-dm doctor
+stremio-dm status
+tail -n 50 ~/.local/state/stremio-dm/injector.log
+tail -n 50 ~/.local/state/stremio-dm/daemon.log
+```
+
+- **"Bridge: not connected"**: Stremio was probably started normally, without the
+  launcher. Run `stremio-dm restart --yes` once.
+- **Right-click does nothing**: make sure the page shows the injected flag:
+  `stremio-dm doctor` should list `Injector: running`. If you updated the code,
+  restart the injector (or `stremio-dm restart --yes`).
+- **"No Stremio streaming server found"**: start Stremio; the daemon scans
+  `127.0.0.1:11470-11490`. Pin a server with `--server http://127.0.0.1:11472`.
+- **Torrent metadata timeout**: the torrent may have no peers. Try another stream
+  or a debrid/direct row.
+- **White video / audio only on Wayland**: Stremio's embedded libmpv render context
+  can produce a white surface while the audio continues; the video is underneath and
+  may appear for a fraction of a second during a resize. Start Stremio through
+  `stremio-dm launch` (which uses XWayland by default), or run
+  `stremio-dm restart --yes --qt-platform xcb` and verify
+  `stremio-dm status` shows `QT_QPA_PLATFORM=xcb`.
+  To use native Wayland deliberately, pass `--qt-platform wayland`; the setting is
+  persisted as `stremioPlatform` in `~/.config/stremio-dm/config.json`.
+- **Brief white flash while toggling fullscreen**: this is Stremio's WebEngine/splash
+  surface repainting over the native MPV video during the resize. The steady state
+  is the video; switching fullscreen again or resizing the window clears it. Under
+  XWayland both windowed and fullscreen render correctly.
+- **No Skip Intro button**: check `stremio-dm status` (injector running), seek into
+  the intro, and confirm `stremio-dm doctor` is green. The title or episode may not
+  have timestamps in IntroDB/AniSkip yet. After updating the files, reload the
+  Stremio page once so the newest userscript is installed.
+- **Skip timestamps are slightly off**: IntroDB data is community-contributed and
+  usually refers to a specific release. Try a different release of the same
+  episode; the button uses the player's actual position.
+- **Orphaned servers after a restart**: `stremio-dm launch` cleans up stale
+  `/opt/stremio/server.js` and `QtWebEngineProcess` children automatically when no
+  native Stremio app is running, and `restart` cleans up the old app's children.
+
+## Limitations
+
+- **HLS (`.m3u8`) streams are not supported yet.** The downloader targets torrents
+  and direct/debrid file URLs. A transcoded HLS row will show a clear error.
+- YouTube streams (`ytId`) are not supported.
+- External-only rows (`externalUrl` with no playable source) cannot be downloaded.
+- The download bridge requires the QtWebEngine build. The Flatpak build uses
+  WebKitGTK and is not supported.
+- Debrid resolve URLs can expire. A paused download resumed much later may need a
+  fresh job if the provider rejects the old URL.
+- Stremio's streaming server applies its own bandwidth limits to torrent downloads.
+- Skip Intro depends on community timestamps. Coverage is not universal, and a
+  different release/cut of an episode can have different intro timings. If there is
+  no IntroDB entry and no AniSkip/MAL mapping, no button is shown.
+- Skip Intro only controls Stremio's player. If you use an external player, the
+  overlay is not available.
+- Native Qt Wayland can leave Stremio's embedded libmpv surface white on some
+  Intel/Mesa systems. The launcher uses XWayland on Wayland by default; a standalone
+  mpv/VLC player is a useful fallback if the embedded surface misbehaves.
+
+## Security notes
+
+- The daemon binds to `127.0.0.1` only and rejects non-local `Host` headers and
+  foreign browser origins.
+- The QtWebEngine DevTools port is also bound to `127.0.0.1`, but it has no
+  authentication. While Stremio is running through the launcher, any local process
+  that can connect to that port can control the Stremio page. This is the same
+  trade-off as running any QtWebEngine app with remote debugging enabled; close
+  Stremio when you do not need the download button.
+- The injector uses a CDP binding rather than page-level HTTP, so the remote
+  Stremio page never receives a token or access to the local API.
+
+## Uninstall
+
+```bash
+stremio-dm uninstall          # remove launchers; keep downloads and state
+stremio-dm uninstall --purge  # also remove state and configuration
+```
+
+Then restart Stremio normally (without the launcher) if you no longer want the
+button.
+
+## Development
+
+```bash
+npm test                 # unit + integration tests (mock Stremio server)
+npm run check            # syntax checks
+node scripts/cdp-probe.js 9222   # inspect the live Stremio page
+```
+
+The tests start a mock Stremio streaming server and exercise torrent downloads,
+pause/resume with `Range`, direct HTTP downloads and the local API end to end.
+
+## License
+
+MIT (for this tool). Stremio itself is separate software with its own license.

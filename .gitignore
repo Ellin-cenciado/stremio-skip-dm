@@ -1,0 +1,15 @@
+# Build artifacts and local tools
+node_modules/
+.cache/
+android-tv/.cache/
+android-tv/out/
+*.apk
+*.apkm
+*.xapk
+*.apks
+*.mpp
+*.jar
+*.keystore
+*.jks
+*.part
+.DS_Store

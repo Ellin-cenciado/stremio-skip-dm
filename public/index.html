@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Stremio Downloads</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <img src="/favicon.svg" alt="" class="brand-icon" />
+          <div>
+            <h1>Stremio Downloads</h1>
+            <p id="serverLine" class="sub">Connecting…</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span id="bridgeChip" class="chip chip-muted" title="Right-click bridge">Bridge: checking…</span>
+          <button id="settingsBtn" class="btn btn-ghost" type="button">Settings</button>
+        </div>
+      </header>
+
+      <div id="bridgeBanner" class="banner hidden">
+        <div class="banner-icon">!</div>
+        <div class="banner-text">
+          <strong>The right-click Download button is not connected.</strong>
+          <span id="bridgeBannerDetail">Start Stremio with the bridge, then right-click any stream.</span>
+        </div>
+        <button id="bannerDismiss" class="btn btn-ghost btn-small" type="button">Dismiss</button>
+      </div>
+
+      <main>
+        <section class="card add-card">
+          <div class="card-head">
+            <h2>Add a download</h2>
+            <div class="tabs" id="addTabs" role="tablist">
+              <button class="tab active" data-tab="magnet" type="button">Magnet / hash</button>
+              <button class="tab" data-tab="url" type="button">Direct URL</button>
+              <button class="tab" data-tab="file" type="button">.torrent file</button>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="magnet">
+            <div class="input-row">
+              <input id="magnetInput" type="text" spellcheck="false" autocomplete="off" placeholder="magnet:?xt=urn:btih:… or a 40-character info hash" />
+              <button id="inspectBtn" class="btn btn-primary" type="button">Inspect</button>
+            </div>
+          </div>
+
+          <div class="tab-panel hidden" data-panel="url">
+            <div class="input-row">
+              <input id="urlInput" type="url" spellcheck="false" autocomplete="off" placeholder="https://example.com/video.mp4" />
+              <button id="urlBtn" class="btn btn-primary" type="button">Download</button>
+            </div>
+            <div class="input-row compact">
+              <input id="urlName" type="text" autocomplete="off" placeholder="Optional file name" />
+            </div>
+          </div>
+
+          <div class="tab-panel hidden" data-panel="file">
+            <div class="input-row">
+              <input id="torrentFile" type="file" accept=".torrent,application/x-bittorrent" />
+              <button id="torrentBtn" class="btn btn-primary" type="button">Inspect</button>
+            </div>
+          </div>
+
+          <div class="options-row">
+            <label for="outInput">Save to</label>
+            <input id="outInput" type="text" spellcheck="false" placeholder="Default download folder" />
+          </div>
+
+          <div id="inspectResult" class="inspect hidden">
+            <div class="inspect-head">
+              <div>
+                <div id="inspectName" class="inspect-name"></div>
+                <div id="inspectHash" class="sub mono"></div>
+              </div>
+              <button id="addSelectedBtn" class="btn btn-primary" type="button">Download selected</button>
+            </div>
+            <div id="fileList" class="file-list"></div>
+          </div>
+        </section>
+
+        <section class="jobs-section">
+          <div class="jobs-head">
+            <div class="filters" id="jobFilters">
+              <button class="filter active" data-filter="all" type="button">All</button>
+              <button class="filter" data-filter="active" type="button">Active</button>
+              <button class="filter" data-filter="completed" type="button">Completed</button>
+            </div>
+            <div class="jobs-actions">
+              <span id="summaryLine" class="sub"></span>
+              <button id="clearBtn" class="btn btn-ghost btn-small" type="button">Clear finished</button>
+            </div>
+          </div>
+          <div id="jobs" class="jobs"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <dialog id="settingsDialog" class="dialog">
+      <form method="dialog" id="settingsForm">
+        <h2>Settings</h2>
+        <label class="field">
+          <span>Download folder</span>
+          <input id="settingDir" type="text" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>Concurrent downloads</span>
+          <input id="settingConcurrency" type="number" min="1" max="10" step="1" />
+        </label>
+        <label class="field">
+          <span>Stremio server</span>
+          <input id="settingServer" type="text" spellcheck="false" placeholder="Auto-detect (e.g. http://127.0.0.1:11472)" />
+        </label>
+        <div class="dialog-actions">
+          <button id="settingsCancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit" value="save">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

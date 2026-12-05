@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Stremio Downloads
+GenericName=Download manager
+Comment=Manage downloads from Stremio
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true

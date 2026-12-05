@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Stremio
+GenericName=Video organizer
+Comment=Stremio with the Stremio Download Manager right-click button
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+StartupWMClass=stremio
+X-KDE-StartupNotify=true
+Actions=RestartWithBridge;
+
+[Desktop Action RestartWithBridge]
+Name=Restart with Download Bridge
+Exec=@EXEC_RESTART@
