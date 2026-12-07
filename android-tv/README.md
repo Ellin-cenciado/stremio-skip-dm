@@ -128,6 +128,53 @@ future updates; a build signed by a different key will not install over it.
 
 The official Stremio app remains installed and untouched.
 
+## Phone build (Android phones)
+
+The upstream patches also support the **phone** UI. A prebuilt, side-by-side
+phone build is included:
+
+| Item | Value |
+| --- | --- |
+| APK | `build/Stremio-Morphe-2.6.1-phone-arm64.apk` |
+| Package | `com.stremio.one.morphe` |
+| Label | Stremio Morphe |
+| Stremio version | 2.6.1 (phone UI, `com.stremio.android.MainActivity`) |
+| Architecture | arm64-v8a |
+| SHA-256 | `1A2B32276551FC14DE8791936B6B094DF6EE037881564DA56982B0EA0EF2481D` |
+
+> **Version disclaimer.** This is a community-patched build, not an official
+> Stremio release. The upstream patch bundle lists phone support for Stremio
+> **2.4.0 and 2.5.0**; this prebuilt is **2.6.1**, outside that tested list.
+> It was built and smoke-tested on a Motorola Moto G32 (Android 13): the phone
+> UI launches and Mod settings shows Intro Skip enabled. Other devices or
+> Stremio versions may behave differently. The official Stremio app remains
+> installed and untouched; the Morphe build is side-by-side with separate data
+> and is signed by Morphe, so Play Store updates do not apply to it.
+
+Install with ADB:
+
+```bash
+adb install -r build/Stremio-Morphe-2.6.1-phone-arm64.apk
+```
+
+Or copy the APK to the phone and open it (allow installs from that app).
+
+1. Open **Stremio Morphe** and sign in; add your addons again (separate data).
+2. Long-press the Stremio Morphe icon → **Mod settings** (the patch also adds a
+   `Mod settings` launcher shortcut).
+3. Intro Skip is on by default. Set **Skip mode** to `Auto` or `Button`, and
+   choose whether credits get a button.
+4. Play an episode with known timestamps.
+
+Uninstall with `adb uninstall com.stremio.one.morphe` or the launcher.
+
+The phone build uses the phone Activity overlay path, so the
+`PlayerFragment view factory not found` warning during patching is expected on
+phones. To reproduce the build, pull the installed 2.6.1 splits, merge them with
+APKEditor (`m -i splits -o universal.apk -clean-meta`), then run Morphe Desktop
+2.6.3 with `patches-1.8.2.mpp` and enable `Intro Skip`, `Mod settings`,
+`Mod settings manifest` and `Side-by-side install`.
+
 ## Supported versions and trade-offs
 
 | Stremio TV | Status | Notes |

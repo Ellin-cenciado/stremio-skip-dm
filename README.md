@@ -78,8 +78,9 @@ troubleshooting and restoring original shortcuts.
 - **Skip Intro**, **Skip Recap** and **Skip Credits** buttons appear in the player
   when the current episode/movie has timestamps in [IntroDB](https://introdb.app),
   with an [AniSkip](https://aniskip.com) fallback for anime.
-- An **Android TV** build workflow for a patched Stremio APK with a real Skip
-  Intro button; see [android-tv/README.md](android-tv/README.md).
+- An **Android TV** build workflow and a side-by-side **Android phone** build of a
+  patched Stremio APK with a real Skip Intro button; see
+  [android-tv/README.md](android-tv/README.md).
 - Everything is user-local. No root, no npm dependencies, no external torrent client.
 
 ## Linux requirements
@@ -214,8 +215,14 @@ cd android-tv
 
 See [android-tv/README.md](android-tv/README.md) for APK acquisition, supported
 versions (1.6.12, 1.10.4, 1.12.0), side-by-side details and the on-TV setup.
-The repo does not include Stremio or patched APKs; the patch bundle is
-downloaded from its upstream GPLv3 project.
+The patch bundle is downloaded from its upstream GPLv3 project.
+
+A side-by-side **Android phone** build is also included:
+`build/Stremio-Morphe-2.6.1-phone-arm64.apk` (`com.stremio.one.morphe`, phone UI,
+arm64-v8a). It is patched from Stremio phone **2.6.1**, which is outside the
+upstream tested list (2.4.0/2.5.0), and was smoke-tested on a Moto G32; see
+[android-tv/README.md#phone-build-android-phones](android-tv/README.md#phone-build-android-phones)
+for the disclaimer and install steps.
 
 ## How it works (Linux)
 
