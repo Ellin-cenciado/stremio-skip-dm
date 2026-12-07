@@ -14,10 +14,19 @@ function firstEnv(...names) {
   return null;
 }
 
+const IS_WIN = process.platform === 'win32';
 const homeDir = os.homedir();
-const configHome = firstEnv('XDG_CONFIG_HOME') || path.join(homeDir, '.config');
-const dataHome = firstEnv('XDG_DATA_HOME') || path.join(homeDir, '.local', 'share');
-const stateHome = firstEnv('XDG_STATE_HOME') || path.join(homeDir, '.local', 'state');
+const appDataDir = firstEnv('APPDATA') || path.join(homeDir, 'AppData', 'Roaming');
+const localAppDataDir = firstEnv('LOCALAPPDATA') || path.join(homeDir, 'AppData', 'Local');
+const configHome = IS_WIN
+  ? appDataDir
+  : firstEnv('XDG_CONFIG_HOME') || path.join(homeDir, '.config');
+const dataHome = IS_WIN
+  ? localAppDataDir
+  : firstEnv('XDG_DATA_HOME') || path.join(homeDir, '.local', 'share');
+const stateHome = IS_WIN
+  ? localAppDataDir
+  : firstEnv('XDG_STATE_HOME') || path.join(homeDir, '.local', 'state');
 const runtimeDir = firstEnv('XDG_RUNTIME_DIR') || null;
 
 const paths = {

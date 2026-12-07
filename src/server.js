@@ -8,7 +8,7 @@ const path = require('node:path');
 
 const { paths, daemonUrl, saveConfig, loadConfig } = require('./config');
 const { StremioError } = require('./stremio-client');
-const { selectFileIndices } = require('./util');
+const { selectFileIndices, revealPath } = require('./util');
 
 const VERSION = require('../package.json').version;
 const BODY_LIMIT = 12 * 1024 * 1024;
@@ -413,9 +413,8 @@ function createServer({ manager, locator, config, logger }) {
         if (action === 'reveal') {
           const job = manager.get(id);
           if (!job) throw new StremioError(`No job with id ${id}`);
-          const { spawn } = require('node:child_process');
           const target = fs.existsSync(job.savePath) ? path.dirname(job.savePath) : config.downloadDir;
-          spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
+          revealPath(target);
           return sendJson(res, 200, { ok: true, path: target });
         }
       }

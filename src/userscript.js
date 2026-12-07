@@ -1,12 +1,13 @@
 /* Stremio Download Manager – injected userscript.
- * This file is loaded by src/injector.js through the QtWebEngine DevTools protocol.
- * It must stay dependency-free and safe to execute on every page load.
+ * Loaded by src/injector.js through the DevTools protocol (QtWebEngine on
+ * Linux, WebView2 on Windows). It must stay dependency-free and safe to
+ * execute on every page load.
  */
 (function () {
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.1.2') return;
+    if (window.__stremioDm.version === '1.3.0') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -16,7 +17,7 @@
     }
   }
 
-  var VERSION = '1.1.2';
+  var VERSION = '1.3.0';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
@@ -318,6 +319,80 @@
     return descriptor;
   }
 
+  // ── Stremio Web / Windows (React + stremio-core) adapter ──────────────────
+  // web.stremio.com does not expose Angular. Stream rows are anchors whose
+  // href carries the encoded stream descriptor, and stremio-core can decode it.
+  function angularAvailable() {
+    return typeof window.angular !== 'undefined' && window.angular && window.angular.element;
+  }
+
+  function findWebStreamAnchor(element) {
+    if (!element || !element.closest) return null;
+    var anchor = element.closest('a[href*="/player/"]');
+    if (!anchor) return null;
+    if (!/stream/i.test(String(anchor.className || ''))) return null;
+    return anchor;
+  }
+
+  function decodeWebStream(anchor) {
+    var href = anchor.getAttribute('href') || '';
+    var encoded = href.split('/')[2] || '';
+    if (!encoded) return Promise.reject(new Error('No encoded stream in this row'));
+    if (!window.core || typeof window.core.decodeStream !== 'function') {
+      return Promise.reject(new Error('Stremio core is not available'));
+    }
+    var payload = encoded;
+    try {
+      payload = decodeURIComponent(encoded);
+    } catch (error) {
+      // keep the raw value
+    }
+    return Promise.resolve(window.core.decodeStream(payload));
+  }
+
+  function descriptorFromWebStream(stream, anchor) {
+    if (!stream || typeof stream !== 'object') return null;
+    var hints = stream.behaviorHints || {};
+    var href = anchor && anchor.getAttribute ? anchor.getAttribute('href') || '' : '';
+    var addonName = null;
+    try {
+      var addonUrl = decodeURIComponent(href.split('/')[3] || '');
+      var host = new URL(addonUrl).hostname.replace(/^www\./, '');
+      addonName = host.split('.')[0];
+      if (addonName) addonName = addonName.charAt(0).toUpperCase() + addonName.slice(1);
+    } catch (error) {
+      // addon name is cosmetic
+    }
+    var filename = hints.filename ? String(hints.filename) : null;
+    var description = stream.description ? String(stream.description).split(/\r?\n/)[0].trim() : '';
+    var descriptor = {
+      infoHash: stream.infoHash || null,
+      fileIdx: stream.fileIdx == null ? null : Number(stream.fileIdx),
+      fileMustInclude: stringList(stream.fileMustInclude),
+      url: stream.url || null,
+      ytId: stream.ytId || stream.yt_id || null,
+      externalUrl: stream.externalUrl || null,
+      filename: filename,
+      title: filename || description || cleanText(stream.title || stream.name, ''),
+      addonName: addonName,
+      magnet: null,
+    };
+    if (!Number.isInteger(descriptor.fileIdx)) descriptor.fileIdx = null;
+    if (descriptor.url && /^magnet:/i.test(descriptor.url)) {
+      descriptor.magnet = descriptor.url;
+      descriptor.infoHash = descriptor.infoHash || parseMagnetInfoHash(descriptor.url);
+    }
+    if (descriptor.url) {
+      var local = parseLocalStreamUrl(descriptor.url);
+      if (local) {
+        descriptor.infoHash = descriptor.infoHash || local.infoHash;
+        if (descriptor.fileIdx == null) descriptor.fileIdx = local.fileIdx;
+      }
+    }
+    if (!descriptor.infoHash && !descriptor.magnet && !descriptor.url) return null;
+    return descriptor;
+  }
+
   function buildItems(descriptor, event) {
     var items = [
       {
@@ -489,6 +564,26 @@
   function onContextMenu(event) {
     var target = event.target;
     if (!target || !target.closest) return;
+    if (!angularAvailable()) {
+      var anchor = findWebStreamAnchor(target);
+      if (!anchor) return;
+      event.preventDefault();
+      event.stopPropagation();
+      var position = { clientX: event.clientX, clientY: event.clientY };
+      decodeWebStream(anchor)
+        .then(function (stream) {
+          var descriptor = descriptorFromWebStream(stream, anchor);
+          if (!descriptor) {
+            showToast('Could not identify this stream', { kind: 'err' });
+            return;
+          }
+          showMenu(position, buildItems(descriptor, event));
+        })
+        .catch(function () {
+          showToast('Could not read this stream', { kind: 'err' });
+        });
+      return;
+    }
     var row = target.closest('li.stream');
     if (!row) return;
     var descriptor = extractDescriptor(row);
@@ -549,7 +644,240 @@
     return found;
   }
 
+  function webPlayerInfo() {
+    var hash = String(window.location.hash || '');
+    var match = /^#\/player\/([^/]+)(?:\/([^/]*)\/([^/]*)\/([^/]*)\/([^/]*)\/([^/]*))?/.exec(hash);
+    if (!match) return null;
+    var type = match[4] ? decodeURIComponent(match[4]) : '';
+    var id = match[5] ? decodeURIComponent(match[5]) : '';
+    var videoId = match[6] ? decodeURIComponent(match[6]) : '';
+    if (!id && !videoId) return null;
+    var parts = (videoId || id).split(':');
+    var baseId = parts[0] || id;
+    var season = parts.length >= 3 ? Number(parts[1]) : null;
+    var episode = parts.length >= 3 ? Number(parts[2]) : null;
+    var imdbId = /^tt\d+/.test(baseId) ? baseId : (/^tt\d+/.test(id) ? id : null);
+    var kitsuId = null;
+    if (/^kitsu:/.test(id)) kitsuId = id.slice(6).split(':')[0];
+    else if (/^kitsu:/.test(baseId)) kitsuId = baseId.slice(6);
+    return {
+      type: type || (season != null ? 'series' : 'movie'),
+      imdbId: imdbId,
+      kitsuId: kitsuId,
+      season: Number.isFinite(season) ? season : null,
+      episode: Number.isFinite(episode) ? episode : null,
+    };
+  }
+
+  var shellPlayer = {
+    transport: null,
+    timeMs: 0,
+    durationMs: 0,
+    paused: null,
+    hasTime: false,
+    nextTry: 0,
+  };
+
+  function handleShellProp(event) {
+    if (!event || typeof event !== 'object') return;
+    var data = event.data;
+    if (event.name === 'time-pos' && typeof data === 'number' && isFinite(data)) {
+      shellPlayer.timeMs = Math.max(0, data * 1000);
+      shellPlayer.hasTime = true;
+    } else if (event.name === 'duration' && typeof data === 'number' && isFinite(data)) {
+      shellPlayer.durationMs = Math.max(0, data * 1000);
+    } else if (event.name === 'pause') {
+      shellPlayer.paused = Boolean(data);
+    }
+  }
+
+  // The Windows desktop shell renders video with native mpv. Its transport is
+  // reachable through the React tree and speaks the same mpv-* protocol as the
+  // player itself, so time/duration can be read and seeking is exact.
+  function findShellTransport() {
+    var element = document.querySelector("[class*='player-container']");
+    if (!element) return null;
+    var key = Object.keys(element).find(function (name) {
+      return name.indexOf('__reactFiber$') === 0;
+    });
+    if (!key) return null;
+    var root = element[key];
+    while (root && root.return) root = root.return;
+    var found = null;
+    var seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+    var visit = function (fiber) {
+      if (!fiber || found) return;
+      if (seen) {
+        if (seen.has(fiber)) return;
+        seen.add(fiber);
+      }
+      var hook = fiber.memoizedState;
+      var depth = 0;
+      while (hook && depth < 60) {
+        var state = hook.memoizedState;
+        if (state && typeof state === 'object' && state.current) {
+          var current = state.current;
+          if (
+            current &&
+            typeof current.send === 'function' &&
+            typeof current.on === 'function' &&
+            current.capabilities
+          ) {
+            found = current;
+            return;
+          }
+        }
+        hook = hook.next;
+        depth += 1;
+      }
+      visit(fiber.child);
+      visit(fiber.sibling);
+    };
+    visit(root);
+    return found;
+  }
+
+  function readReactPlayerState() {
+    var element = document.querySelector("[class*='player-container']");
+    if (!element) return null;
+    var key = Object.keys(element).find(function (name) {
+      return name.indexOf('__reactFiber$') === 0;
+    });
+    var fiber = key ? element[key] : null;
+    for (var depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+      var hook = fiber.memoizedState;
+      var index = 0;
+      while (hook && index < 80) {
+        var state = hook.memoizedState;
+        if (
+          state &&
+          typeof state === 'object' &&
+          state.time !== undefined &&
+          state.duration !== undefined &&
+          state.paused !== undefined
+        ) {
+          return state;
+        }
+        hook = hook.next;
+        index += 1;
+      }
+    }
+    return null;
+  }
+
+  function ensureShellTransport() {
+    var transport = shellPlayer.transport;
+    if (transport && transport.active !== false) return transport;
+    shellPlayer.transport = null;
+    transport = findShellTransport();
+    if (!transport) return null;
+    shellPlayer.transport = transport;
+    shellPlayer.timeMs = 0;
+    shellPlayer.durationMs = 0;
+    shellPlayer.hasTime = false;
+    try {
+      transport.on('mpv-prop-change', handleShellProp);
+      transport.send('mpv-observe-prop', 'time-pos');
+      transport.send('mpv-observe-prop', 'duration');
+      transport.send('mpv-observe-prop', 'pause');
+    } catch (error) {
+      // the transport may be tearing down
+    }
+    return transport;
+  }
+
+  function shellSeek(targetMs) {
+    var transport = shellPlayer.transport;
+    var seconds = Math.max(0, (Number(targetMs) || 0) / 1000);
+    if (!transport || !Number.isFinite(seconds)) return;
+    try {
+      transport.send('mpv-set-prop', ['time-pos', seconds]);
+      shellPlayer.timeMs = seconds * 1000;
+      shellPlayer.hasTime = true;
+    } catch (error) {
+      // ignore a closed player
+    }
+  }
+
+  function makeSkipContext(info, player, lengthMs) {
+    return {
+      player: player,
+      imdbId: info.imdbId,
+      kitsuId: info.kitsuId,
+      malId: null,
+      season: info.season,
+      episode: info.episode,
+      isMovie: info.type === 'movie',
+      lengthMs: lengthMs,
+      key: [
+        info.imdbId || '',
+        info.season == null ? '' : info.season,
+        info.episode == null ? '' : info.episode,
+        info.type,
+        info.kitsuId || '',
+      ].join('|'),
+    };
+  }
+
+  function getWebSkipContext() {
+    var info = webPlayerInfo();
+    if (!info) return null;
+    var video = document.querySelector('video');
+    if (video) {
+      var duration = Number(video.duration);
+      var videoLengthMs = Number.isFinite(duration) && duration > 0 ? duration * 1000 : 0;
+      var videoPlayer = {
+        get time() {
+          return (Number(video.currentTime) || 0) * 1000;
+        },
+        set time(value) {
+          var seconds = (Number(value) || 0) / 1000;
+          if (!Number.isFinite(seconds)) return;
+          try {
+            video.currentTime = Math.max(0, seconds);
+          } catch (error) {
+            // ignore an unseekable stream
+          }
+        },
+        get length() {
+          return videoLengthMs;
+        },
+      };
+      return makeSkipContext(info, videoPlayer, videoLengthMs);
+    }
+    if (!shellPlayer.transport && Date.now() < shellPlayer.nextTry) return null;
+    shellPlayer.nextTry = Date.now() + 2000;
+    var transport = ensureShellTransport();
+    if (!transport) return null;
+    if (!shellPlayer.hasTime) {
+      // mpv does not emit time-pos while paused, so seed the first value from
+      // the player component's own React state.
+      var reactState = readReactPlayerState();
+      if (reactState && typeof reactState.time === 'number' && isFinite(reactState.time)) {
+        shellPlayer.timeMs = Math.max(0, reactState.time);
+        if (typeof reactState.duration === 'number' && isFinite(reactState.duration)) {
+          shellPlayer.durationMs = Math.max(0, reactState.duration);
+        }
+        shellPlayer.hasTime = true;
+      }
+    }
+    if (!shellPlayer.hasTime) return null;
+    var shellBackedPlayer = {
+      get time() {
+        return shellPlayer.timeMs;
+      },
+      set time(value) {
+        shellSeek(value);
+      },
+      get length() {
+        return shellPlayer.durationMs;
+      },
+    };
+    return makeSkipContext(info, shellBackedPlayer, shellPlayer.durationMs);
+  }
+
   function getSkipContext() {
+    if (!angularAvailable()) return getWebSkipContext();
     var injector = getInjector();
     if (!injector) return null;
     var state = null;
@@ -816,6 +1144,14 @@
 
   function cleanupInjection() {
     document.removeEventListener('contextmenu', onContextMenu, true);
+    try {
+      if (shellPlayer && shellPlayer.transport && typeof shellPlayer.transport.off === 'function') {
+        shellPlayer.transport.off('mpv-prop-change', handleShellProp);
+      }
+    } catch (error) {
+      // the shell may already be closed
+    }
+    if (shellPlayer) shellPlayer.transport = null;
     if (skipState.timer) {
       clearInterval(skipState.timer);
       skipState.timer = null;

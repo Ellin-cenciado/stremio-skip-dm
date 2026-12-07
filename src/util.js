@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const INFO_HASH_RE = /^[a-f0-9]{40}$/i;
@@ -242,6 +243,43 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+// Opens a URL (or a file) with the platform's default handler, without
+// blocking and without flashing a console window on Windows.
+function openExternal(target) {
+  if (!target) return false;
+  try {
+    if (process.platform === 'win32') {
+      spawn('rundll32.exe', ['url.dll,FileProtocolHandler', String(target)], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [String(target)], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [String(target)], { detached: true, stdio: 'ignore' }).unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Opens a directory in the system file manager (Explorer on Windows).
+function revealPath(target) {
+  if (!target) return false;
+  try {
+    if (process.platform === 'win32') {
+      spawn('explorer.exe', [String(target)], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      openExternal(target);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   BASE32_ALPHABET,
   VIDEO_EXTENSIONS,
@@ -265,4 +303,6 @@ module.exports = {
   cleanTitle,
   sleep,
   clamp,
+  openExternal,
+  revealPath,
 };

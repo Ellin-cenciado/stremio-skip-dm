@@ -1,5 +1,9 @@
 # Stremio Download Manager
 
+> **Windows:** this checkout includes an unofficial Windows port using Stremio's
+> WebView2 DevTools bridge. See [WINDOWS.md](WINDOWS.md) for install, shortcuts
+> and troubleshooting.
+
 A small, self-contained companion for the native Linux Stremio desktop app
 (`/usr/bin/stremio`). It adds a **Download** item to the right-click menu of every
 stream row, downloads the selected stream in the background with progress,

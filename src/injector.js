@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const { EventEmitter } = require('node:events');
 const { fetchSegments } = require('./skip-db');
+const { openExternal } = require('./util');
 
 const BINDING_NAME = '__stremioDmBridge';
 const DEFAULT_DAEMON = 'http://127.0.0.1:8790';
@@ -145,10 +146,11 @@ class Injector {
   }
 
   start() {
-    this.logger.info(`Injector watching QtWebEngine debugging endpoint on 127.0.0.1:${this.port}`);
+    this.logger.info(`Injector watching Stremio debugging endpoint on 127.0.0.1:${this.port}`);
     this.poll();
+    // Keep this timer referenced: the injector is a background daemon and must
+    // survive while Stremio is still starting (its page target may not exist yet).
     this.timer = setInterval(() => this.poll(), this.pollMs);
-    if (this.timer.unref) this.timer.unref();
   }
 
   stop() {
@@ -290,8 +292,7 @@ class Injector {
         result = await this.download(message.stream);
         if (result && result.ok) this.stats.downloads += 1;
       } else if (message.type === 'open') {
-        const { spawn } = require('node:child_process');
-        spawn('xdg-open', [this.daemonUrl], { detached: true, stdio: 'ignore' }).unref();
+        openExternal(this.daemonUrl);
         result = { ok: true };
       } else if (message.type === 'segments') {
         result = await this.segments(message);

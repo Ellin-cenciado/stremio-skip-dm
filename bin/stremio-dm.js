@@ -13,7 +13,7 @@ const { ServerLocator, discoverServers } = require('../src/stremio-client');
 const { DownloadManager } = require('../src/download-manager');
 const { createServer } = require('../src/server');
 const { Injector } = require('../src/injector');
-const { selectFileIndices, matchFile, formatBytes, formatSpeed, formatDuration, cleanTitle } = require('../src/util');
+const { selectFileIndices, matchFile, formatBytes, formatSpeed, formatDuration, cleanTitle, openExternal } = require('../src/util');
 
 const VERSION = require('../package.json').version;
 
@@ -196,6 +196,7 @@ function printFiles(files) {
 }
 
 function notify(title, body) {
+  if (process.platform === 'win32') return;
   try {
     spawn('notify-send', ['--app-name=Stremio Download Manager', title, body], {
       detached: true,
@@ -207,11 +208,7 @@ function notify(title, body) {
 }
 
 function openUrl(url) {
-  try {
-    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
-  } catch {
-    // ignore
-  }
+  openExternal(url);
 }
 
 function printHelp() {
@@ -244,8 +241,9 @@ Options:
   --port <n>          Download daemon port (default 8790)
   --server <url>      Pin a Stremio streaming server (e.g. http://127.0.0.1:11472)
   --dir <path>        Download directory
-  --debug-port <n>    Preferred QtWebEngine DevTools port (default 9222)
-  --qt-platform <p>   Stremio Qt platform: auto (default), xcb, or wayland
+  --debug-port <n>    Preferred DevTools port (default 9222)
+  --restart-if-needed Restart Stremio only when it runs without the bridge
+  --qt-platform <p>   Stremio Qt platform: auto (default), xcb, or wayland (Linux)
   --file <idx|name>   Select a torrent file (repeatable; add)
   --all               Add all files (add)
   --name <text>       Display / output name
@@ -351,6 +349,7 @@ async function cmdLaunch(positional, flags) {
       config,
       logger,
       restart: Boolean(flags.restart),
+      restartIfNeeded: flags['restart-if-needed'] === true,
       wait: flags.wait !== false,
     });
     console.log(`${color.green}✓${color.reset} ${result.message}`);
@@ -574,8 +573,13 @@ async function cmdDoctor(flags) {
   const checks = [];
   const add = (name, ok, detail) => checks.push({ name, ok, detail });
   add('Node.js >= 22', Number(process.versions.node.split('.')[0]) >= 22, process.version);
-  const binary = require('../src/launcher').findNativeBinary();
-  add('Native Stremio binary', Boolean(binary), binary || 'not found at /usr/bin/stremio');
+  const launcherModule = require('../src/launcher');
+  const binary = launcherModule.findNativeBinary();
+  add(
+    'Stremio binary',
+    Boolean(binary),
+    binary || `not found (tried: ${launcherModule.STREMIO_BINARY_CANDIDATES.join(', ')})`,
+  );
   const servers = await discoverServers();
   add('Stremio streaming server', servers.length > 0, servers.map((s) => `${s.baseUrl} (${s.kind}, v${s.version})`).join(', ') || 'none found');
   const daemonUp = await isDaemonUp(config, 800);
@@ -583,7 +587,7 @@ async function cmdDoctor(flags) {
   if (daemonUp) {
     try {
       const bridge = await api(config, '/api/bridge');
-      add('QtWebEngine debug bridge', Boolean(bridge.debugUp), bridge.debugUp ? `127.0.0.1:${bridge.debugPort}` : 'not open');
+      add('DevTools bridge', Boolean(bridge.debugUp), bridge.debugUp ? `127.0.0.1:${bridge.debugPort}` : 'not open');
       add('Injector', Boolean(bridge.injectorRunning), bridge.injectorRunning ? `pid ${bridge.injectorPid}` : 'not running');
       add(
         'Stremio process',
@@ -610,6 +614,20 @@ async function cmdDoctor(flags) {
 }
 
 function cmdInstall(flags) {
+  if (process.platform === 'win32') {
+    const script = path.join(paths.root, 'scripts', 'install-windows.ps1');
+    if (!fs.existsSync(script)) throw new Error(`Installer not found: ${script}`);
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
+      stdio: 'inherit',
+      windowsHide: false,
+    });
+    return new Promise((resolve) => {
+      child.on('exit', (code) => {
+        process.exitCode = code || 0;
+        resolve();
+      });
+    });
+  }
   const config = configFromFlags(flags);
   ensureDirs();
   fs.mkdirSync(paths.localBinDir, { recursive: true });
@@ -661,6 +679,19 @@ function cmdInstall(flags) {
 }
 
 function cmdUninstall(flags) {
+  if (process.platform === 'win32') {
+    const script = path.join(paths.root, 'scripts', 'uninstall-windows.ps1');
+    if (!fs.existsSync(script)) throw new Error(`Uninstaller not found: ${script}`);
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script];
+    if (flags.purge) args.push('-Purge');
+    const child = spawn('powershell.exe', args, { stdio: 'inherit', windowsHide: false });
+    return new Promise((resolve) => {
+      child.on('exit', (code) => {
+        process.exitCode = code || 0;
+        resolve();
+      });
+    });
+  }
   const link = path.join(paths.localBinDir, 'stremio-dm');
   try {
     fs.rmSync(link, { force: true });
