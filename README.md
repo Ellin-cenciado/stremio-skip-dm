@@ -1,19 +1,65 @@
 # Stremio Download Manager
 
-> **Windows:** this checkout includes an unofficial Windows port using Stremio's
-> WebView2 DevTools bridge. See [WINDOWS.md](WINDOWS.md) for install, shortcuts
-> and troubleshooting.
+A small, self-contained companion for the Stremio desktop app on Linux and
+Windows. It adds a **Download** item to the right-click menu of every stream row,
+downloads the selected stream in the background with progress, pause/resume and a
+local dashboard, and adds **Skip Intro / Recap / Credits** buttons driven by
+community timestamp databases.
 
-A small, self-contained companion for the native Linux Stremio desktop app
-(`/usr/bin/stremio`). It adds a **Download** item to the right-click menu of every
-stream row, downloads the selected stream in the background with progress,
-pause/resume and a local dashboard, and adds **Skip Intro / Recap / Credits**
-buttons driven by community timestamp databases.
-
-The menu item is rendered with Stremio's own context-menu component, so it matches
-the rest of the UI.
+The menu item is rendered with Stremio's own context-menu component on Linux, so
+it matches the rest of the UI; on Windows it uses a matching local menu.
 
 ![Stremio Download Manager dashboard](docs/dashboard.png)
+
+## Windows
+
+Windows Stremio runs the WebView2 shell (`stremio-shell-ng.exe`) with the new
+React frontend, so it uses a platform adapter instead of the QtWebEngine
+injection. The launcher enables the WebView2 DevTools bridge, the injector
+decodes stream rows from their player links, and Skip Intro drives the native
+mpv player directly.
+
+**Requirements:** Windows 10/11 with the regular Stremio for Windows (WebView2
+build). Node.js is **not** required — the installer bundles a private Node 22
+runtime.
+
+**Install from a checkout:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+```
+
+This installs to `%LOCALAPPDATA%\Programs\stremio-dm` and creates two shortcuts
+on the Desktop and in the Start Menu:
+
+- **Stremio (Download Manager)** — starts Stremio with the bridge, daemon and
+  injector. Clicking it while Stremio is already open raises the window.
+- **Stremio Downloads** — opens the dashboard at <http://127.0.0.1:8790>.
+
+To use your normal **Stremio** icon, point it at
+`%LOCALAPPDATA%\Programs\stremio-dm\launch.cmd` (keep a copy of the original
+shortcut if you want to restore it later).
+
+**Use:** start Stremio from the launcher, open a movie/show, and right-click a
+stream → **Download**. The dashboard, queue and logs live under
+`%LOCALAPPDATA%\stremio-dm`; downloads go to `%USERPROFILE%\Downloads\Stremio`.
+The CLI is `%LOCALAPPDATA%\Programs\stremio-dm\stremio-dm.cmd`:
+
+```bat
+%LOCALAPPDATA%\Programs\stremio-dm\stremio-dm.cmd status
+%LOCALAPPDATA%\Programs\stremio-dm\stremio-dm.cmd doctor
+```
+
+**Uninstall** (keeps downloads and queue):
+
+```bat
+%LOCALAPPDATA%\Programs\stremio-dm\stremio-dm.cmd uninstall
+```
+
+Add `--purge` to remove settings and queue as well.
+
+See [WINDOWS.md](WINDOWS.md) for install paths, how the adapter works,
+troubleshooting and restoring original shortcuts.
 
 ## What it does
 
@@ -34,7 +80,7 @@ the rest of the UI.
   Intro button; see [android-tv/README.md](android-tv/README.md).
 - Everything is user-local. No root, no npm dependencies, no external torrent client.
 
-## Requirements
+## Linux requirements
 
 - Linux with the **native QtWebEngine build** of Stremio at `/usr/bin/stremio`
   (the Flatpak/WebKit build is not supported for injection).
@@ -46,7 +92,7 @@ the rest of the UI.
   surface** under a native Qt Wayland context (audio keeps playing, and the picture
   may flash briefly during a window resize). Use `--qt-platform wayland` to opt out.
 
-## Install
+## Linux install
 
 ```bash
 cd stremio-download-manager
@@ -169,7 +215,7 @@ versions (1.6.12, 1.10.4, 1.12.0), side-by-side details and the on-TV setup.
 The repo does not include Stremio or patched APKs; the patch bundle is
 downloaded from its upstream GPLv3 project.
 
-## How it works
+## How it works (Linux)
 
 ```
 Stremio (QtWebEngine)
@@ -203,7 +249,7 @@ The daemon does **not** call `/:infoHash/remove` automatically: removing an engi
 could interrupt a stream that is currently playing in Stremio. Idle engines are
 cleaned up by Stremio itself.
 
-## Files and paths
+## Files and paths (Linux)
 
 | Path | Purpose |
 | --- | --- |
@@ -214,7 +260,7 @@ cleaned up by Stremio itself.
 | `~/.local/state/stremio-dm/torrents/` | uploaded `.torrent` files |
 | `~/Downloads/Stremio/` | default download folder |
 
-## Troubleshooting
+## Troubleshooting (Linux)
 
 ```bash
 stremio-dm doctor
@@ -287,7 +333,7 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
 - The injector uses a CDP binding rather than page-level HTTP, so the remote
   Stremio page never receives a token or access to the local API.
 
-## Uninstall
+## Uninstall (Linux)
 
 ```bash
 stremio-dm uninstall          # remove launchers; keep downloads and state
