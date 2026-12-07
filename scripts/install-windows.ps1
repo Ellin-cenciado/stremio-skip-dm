@@ -97,6 +97,46 @@ New-Shortcut (Join-Path $desktop 'Stremio Downloads.lnk') (Join-Path $InstallDir
 New-Shortcut (Join-Path $startMenu 'Stremio (Download Manager).lnk') (Join-Path $InstallDir 'launch.cmd') 'Start Stremio with the Download menu and Skip Intro buttons'
 New-Shortcut (Join-Path $startMenu 'Stremio Downloads.lnk') (Join-Path $InstallDir 'dashboard.cmd') 'Open the Stremio download dashboard'
 
+# Keep the normal Stremio icons working through the bridge. Stremio updates
+# recreate the Start Menu shortcut and point it at stremio-shell-ng.exe again,
+# which starts the app without the DevTools bridge.
+$backupDir = Join-Path $InstallDir 'shortcut-backups'
+New-Item -ItemType Directory -Force $backupDir | Out-Null
+$launchPath = Join-Path $InstallDir 'launch.cmd'
+$shell = New-Object -ComObject WScript.Shell
+$existingShortcuts = @(
+  @{ Link = (Join-Path $desktop 'Stremio.lnk'); Backup = 'Stremio.Desktop.lnk' },
+  @{ Link = (Join-Path $programs 'Stremio.lnk'); Backup = 'Stremio.StartMenu.lnk' }
+)
+foreach ($entry in $existingShortcuts) {
+  if (-not (Test-Path $entry.Link)) { continue }
+  $shortcut = $shell.CreateShortcut($entry.Link)
+  $target = [string]$shortcut.TargetPath
+  if (-not $target) { continue }
+  if ($target -ieq $launchPath) { continue }
+  if ($target -notmatch '(?i)stremio') { continue }
+  $backupPath = Join-Path $backupDir $entry.Backup
+  if (-not (Test-Path $backupPath)) { Copy-Item $entry.Link $backupPath -Force }
+  $shortcut.TargetPath = $launchPath
+  $shortcut.Arguments = ''
+  $shortcut.WorkingDirectory = $InstallDir
+  $shortcut.IconLocation = "$icon,0"
+  $shortcut.Description = 'Start Stremio with the Download menu and Skip Intro buttons'
+  $shortcut.WindowStyle = 7
+  $shortcut.Save()
+  Write-Host "Repointed $($entry.Link)"
+}
+$restoreLines = @('$ErrorActionPreference = ''Stop''', '$backup = $PSScriptRoot')
+foreach ($entry in $existingShortcuts) {
+  if (Test-Path (Join-Path $backupDir $entry.Backup)) {
+    $restoreLines += "Copy-Item (Join-Path `$backup '$($entry.Backup)') -Destination `"$($entry.Link)`" -Force"
+  }
+}
+if ($restoreLines.Count -gt 2) {
+  $restoreLines += "Write-Host 'Restored the original Stremio shortcuts.'"
+  Set-Content -Path (Join-Path $backupDir 'restore-stremio-shortcuts.ps1') -Value $restoreLines -Encoding ASCII
+}
+
 Write-Host ''
 Write-Host "Installed to $InstallDir"
 Write-Host "CLI: $(Join-Path $InstallDir 'stremio-dm.cmd') status"

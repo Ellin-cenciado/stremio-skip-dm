@@ -22,11 +22,13 @@ Shortcuts created:
   *Stremio Download Manager* — starts Stremio with the bridge and the injector.
 - **Stremio Downloads** — opens the dashboard at <http://127.0.0.1:8790>.
 
-The existing **Stremio** shortcuts (Desktop and Start Menu) were repointed to the
-launcher, so the normal icon now starts the bridged app. The originals are kept
-in `%LOCALAPPDATA%\Programs\stremio-dm\shortcut-backups`; run
-`restore-stremio-shortcuts.ps1` there to put them back. Clicking the icon while
-Stremio is already open raises its window.
+The installer repoints the existing **Stremio** shortcuts (Desktop and Start
+Menu) to the launcher, so the normal icon starts the bridged app. The originals
+are kept in `%LOCALAPPDATA%\Programs\stremio-dm\shortcut-backups`; run
+`restore-stremio-shortcuts.ps1` there to put them back. Stremio updates can
+recreate the Start Menu shortcut and point it at `stremio-shell-ng.exe` again;
+re-run `install-windows.ps1` (or `stremio-dm.cmd install`) after an update to
+repoint it. Clicking the icon while Stremio is already open raises its window.
 
 ## How it works
 

@@ -36,9 +36,11 @@ on the Desktop and in the Start Menu:
   injector. Clicking it while Stremio is already open raises the window.
 - **Stremio Downloads** — opens the dashboard at <http://127.0.0.1:8790>.
 
-To use your normal **Stremio** icon, point it at
-`%LOCALAPPDATA%\Programs\stremio-dm\launch.cmd` (keep a copy of the original
-shortcut if you want to restore it later).
+The installer also repoints your existing **Stremio** Desktop and Start Menu
+shortcuts to `%LOCALAPPDATA%\Programs\stremio-dm\launch.cmd`, keeping the
+originals in `shortcut-backups`. Stremio updates may reset the Start Menu
+shortcut and start the app without the bridge; re-run the installer (or
+`stremio-dm.cmd install`) after an update.
 
 **Use:** start Stremio from the launcher, open a movie/show, and right-click a
 stream → **Download**. The dashboard, queue and logs live under
