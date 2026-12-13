@@ -7,7 +7,7 @@
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.3.0') return;
+    if (window.__stremioDm.version === '1.4.1') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -17,10 +17,13 @@
     }
   }
 
-  var VERSION = '1.3.0';
+  var VERSION = '1.4.1';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
+  // Bridge messages queued for the polling transport (WebKit inspector has
+  // no Runtime.addBinding). The injector drains this via Runtime.evaluate.
+  var bridgeOutbox = [];
   var seq = 0;
   var toastEl = null;
   var toastTimer = null;
@@ -146,7 +149,11 @@
           return;
         }
       } catch (error) {
-        // fall through to the HTTP fallback
+        // fall through to the polling bridge / HTTP fallback
+      }
+      if (window.__stremioDmBridgeMode === 'polling') {
+        bridgeOutbox.push(message);
+        return;
       }
       // Fallback for when the CDP injector is not attached.
       var endpoint = payload.type === 'download' ? '/api/streams/download' : null;
@@ -178,6 +185,13 @@
   window.__stremioDmResult = function (id, result) {
     var callback = pending[id];
     if (callback) callback(result);
+  };
+
+  window.__stremioDmTakeBridgeMessages = function () {
+    if (!bridgeOutbox.length) return '';
+    var drained = bridgeOutbox.slice();
+    bridgeOutbox.length = 0;
+    return JSON.stringify(drained);
   };
 
   function openManager() {
@@ -644,13 +658,25 @@
     return found;
   }
 
+  function safeDecodeSegment(segment) {
+    var clean = String(segment || '').split('?')[0].split('#')[0];
+    try {
+      return decodeURIComponent(clean);
+    } catch (error) {
+      return clean;
+    }
+  }
+
   function webPlayerInfo() {
     var hash = String(window.location.hash || '');
     var match = /^#\/player\/([^/]+)(?:\/([^/]*)\/([^/]*)\/([^/]*)\/([^/]*)\/([^/]*))?/.exec(hash);
     if (!match) return null;
-    var type = match[4] ? decodeURIComponent(match[4]) : '';
-    var id = match[5] ? decodeURIComponent(match[5]) : '';
-    var videoId = match[6] ? decodeURIComponent(match[6]) : '';
+    var type = match[4] ? safeDecodeSegment(match[4]) : '';
+    var id = match[5] ? safeDecodeSegment(match[5]) : '';
+    // The last segment can carry a query suffix (the Flatpak shell resumes
+    // with "?position=114"); without stripping it the episode number parses
+    // as NaN and no skip segment is ever looked up.
+    var videoId = match[6] ? safeDecodeSegment(match[6]) : '';
     if (!id && !videoId) return null;
     var parts = (videoId || id).split(':');
     var baseId = parts[0] || id;
@@ -689,6 +715,75 @@
     } else if (event.name === 'pause') {
       shellPlayer.paused = Boolean(data);
     }
+  }
+
+  // The Linux (Flatpak) shell also plays through native mpv, but its
+  // preload script exposes the shell IPC directly as window.ipc (with a
+  // window.qt.webChannelTransport.send shim). Messages to the shell are
+  // {type:6, args:[name, data]}; mpv property changes come back as
+  // {type:1, object:'transport', args:['mpv-prop-change', {name, data}]}.
+  // This is the fallback transport when the React-tree transport below
+  // cannot be found.
+  var ipcShell = { registered: false, listener: null };
+
+  function sendIpcToShell(name, data) {
+    var message = JSON.stringify({ type: 6, args: data === undefined ? [name] : [name, data] });
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(message);
+        return true;
+      }
+    } catch (error) {
+      // try the qt shim below
+    }
+    try {
+      if (window.qt && window.qt.webChannelTransport && typeof window.qt.webChannelTransport.send === 'function') {
+        window.qt.webChannelTransport.send(message);
+        return true;
+      }
+    } catch (error) {
+      // no shell channel
+    }
+    return false;
+  }
+
+  function handleIpcMessage(event) {
+    var raw = event && event.data;
+    var message = null;
+    try {
+      message = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch (error) {
+      return;
+    }
+    if (!message || typeof message !== 'object') return;
+    var args = message.args;
+    if (Array.isArray(args) && args[0] === 'mpv-prop-change' && args[1] && typeof args[1] === 'object') {
+      handleShellProp({ name: args[1].name, data: args[1].data });
+    }
+  }
+
+  function ensureIpcShellTransport() {
+    if (!window.ipc || typeof window.ipc.addEventListener !== 'function') return null;
+    if (!ipcShell.registered) {
+      ipcShell.listener = handleIpcMessage;
+      try {
+        window.ipc.addEventListener('message', ipcShell.listener);
+        ipcShell.registered = true;
+      } catch (error) {
+        ipcShell.registered = false;
+        ipcShell.listener = null;
+        return null;
+      }
+    }
+    return {
+      active: true,
+      isIpcShell: true,
+      send: function (name, data) {
+        sendIpcToShell(name, data);
+      },
+      on: function () {},
+      off: function () {},
+    };
   }
 
   // The Windows desktop shell renders video with native mpv. Its transport is
@@ -769,7 +864,7 @@
     var transport = shellPlayer.transport;
     if (transport && transport.active !== false) return transport;
     shellPlayer.transport = null;
-    transport = findShellTransport();
+    transport = findShellTransport() || ensureIpcShellTransport();
     if (!transport) return null;
     shellPlayer.transport = transport;
     shellPlayer.timeMs = 0;
@@ -823,7 +918,10 @@
     var info = webPlayerInfo();
     if (!info) return null;
     var video = document.querySelector('video');
-    if (video) {
+    // Native-shell builds (Windows WebView2, Linux Flatpak) may keep an idle
+    // <video> element around; only treat it as the player when it actually
+    // has a duration, otherwise fall through to the shell mpv transport.
+    if (video && Number.isFinite(Number(video.duration)) && Number(video.duration) > 0) {
       var duration = Number(video.duration);
       var videoLengthMs = Number.isFinite(duration) && duration > 0 ? duration * 1000 : 0;
       var videoPlayer = {
@@ -1144,6 +1242,21 @@
 
   function cleanupInjection() {
     document.removeEventListener('contextmenu', onContextMenu, true);
+    bridgeOutbox.length = 0;
+    try {
+      if (
+        ipcShell.registered &&
+        window.ipc &&
+        typeof window.ipc.removeEventListener === 'function' &&
+        ipcShell.listener
+      ) {
+        window.ipc.removeEventListener('message', ipcShell.listener);
+      }
+    } catch (error) {
+      // the shell may already be closed
+    }
+    ipcShell.registered = false;
+    ipcShell.listener = null;
     try {
       if (shellPlayer && shellPlayer.transport && typeof shellPlayer.transport.off === 'function') {
         shellPlayer.transport.off('mpv-prop-change', handleShellProp);

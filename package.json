@@ -1,6 +1,6 @@
 {
   "name": "stremio-download-manager",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "description": "Download manager and Skip Intro overlay for the Stremio desktop app",
   "private": true,
   "type": "commonjs",
@@ -11,7 +11,7 @@
     "start": "node bin/stremio-dm.js serve --open",
     "launch": "node bin/stremio-dm.js launch",
     "test": "node --test \"test/*.test.js\"",
-    "check": "node --check bin/stremio-dm.js && node --check src/download-manager.js && node --check src/injector.js && node --check src/stremio-client.js && node --check src/server.js && node --check src/skip-db.js"
+    "check": "node --check bin/stremio-dm.js && node --check src/download-manager.js && node --check src/injector.js && node --check src/launcher.js && node --check src/userscript.js && node --check src/stremio-client.js && node --check src/server.js && node --check src/skip-db.js"
   },
   "engines": {
     "node": ">=22"

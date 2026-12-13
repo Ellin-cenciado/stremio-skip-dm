@@ -75,6 +75,7 @@ function configFromFlags(flags) {
   if (flags['debug-port'] != null) overrides.debugPort = Number(flags['debug-port']);
   if (flags.concurrency != null) overrides.concurrency = Number(flags.concurrency);
   if (flags['qt-platform'] != null) overrides.stremioPlatform = String(flags['qt-platform']);
+  if (flags.backend != null && flags.backend !== true) overrides.backend = String(flags.backend).toLowerCase();
   return loadConfig(overrides);
 }
 
@@ -244,6 +245,7 @@ Options:
   --debug-port <n>    Preferred DevTools port (default 9222)
   --restart-if-needed Restart Stremio only when it runs without the bridge
   --qt-platform <p>   Stremio Qt platform: auto (default), xcb, or wayland (Linux)
+  --backend <b>       Stremio install: auto (default), native, or flatpak (Linux)
   --file <idx|name>   Select a torrent file (repeatable; add)
   --all               Add all files (add)
   --name <text>       Display / output name
@@ -312,11 +314,14 @@ async function cmdServe(positional, flags) {
 
 async function cmdInject(flags) {
   const config = configFromFlags(flags);
-  const port = Number(flags.port) || (require('../src/launcher').readDebugInfo() || {}).port || config.debugPort;
+  const storedDebug = require('../src/launcher').readDebugInfo() || {};
+  const port = Number(flags.port) || storedDebug.port || config.debugPort;
+  const protocol =
+    flags.protocol === 'webkit' || flags.protocol === 'cdp' ? flags.protocol : storedDebug.protocol || 'auto';
   const daemon = flags.daemon || daemonUrl(config);
   const userscript = fs.readFileSync(paths.userscriptFile, 'utf8');
   const logger = createLogger({ file: paths.injectorLogFile, label: 'injector' });
-  const injector = new Injector({ port, daemonUrl: daemon, userscript, logger });
+  const injector = new Injector({ port, daemonUrl: daemon, userscript, logger, protocol });
   fs.writeFileSync(paths.injectorPidFile, `${process.pid}\n`, { mode: 0o600 });
   logger.info(`Injector starting (pid ${process.pid})`);
   injector.start();
@@ -342,6 +347,11 @@ async function cmdLaunch(positional, flags) {
     stored.stremioPlatform = String(flags['qt-platform']);
     saveConfig(stored);
   }
+  if (flags.backend != null && flags.backend !== true) {
+    const stored = loadConfig();
+    stored.backend = String(flags.backend).toLowerCase();
+    saveConfig(stored);
+  }
   const logger = createLogger({ file: paths.logFile, label: 'launch', mirror: Boolean(process.stdout.isTTY) });
   const launcher = require('../src/launcher');
   try {
@@ -353,6 +363,9 @@ async function cmdLaunch(positional, flags) {
       wait: flags.wait !== false,
     });
     console.log(`${color.green}✓${color.reset} ${result.message}`);
+    if (result.backend === 'flatpak') {
+      console.log(`  Backend: ${color.cyan}Flatpak ${result.flatpakAppId || ''}${result.engine ? ` (${result.engine})` : ''}${color.reset}`);
+    }
     console.log(`  DevTools bridge: ${color.cyan}127.0.0.1:${result.debugPort}${color.reset}`);
     console.log(`  Download manager: ${color.cyan}${result.daemon}${color.reset}`);
     console.log(`  ${color.dim}Right-click any stream in Stremio and choose "Download".${color.reset}`);
@@ -484,7 +497,7 @@ async function cmdStatus(flags) {
   if (bridge) {
     console.log(`${color.bold}Bridge${color.reset}     ${bridge.debugUp ? color.green + 'open' : color.red + 'not connected'}${color.reset} on 127.0.0.1:${bridge.debugPort || '?'}`);
     console.log(`${color.bold}Injector${color.reset}   ${bridge.injectorRunning ? color.green + 'running' : color.yellow + 'stopped'}${color.reset}${bridge.injectorPid ? ` (pid ${bridge.injectorPid})` : ''}`);
-    console.log(`${color.bold}Stremio${color.reset}    ${bridge.running ? color.green + 'running' : color.dim + 'not running'}${color.reset}${bridge.stremioRunning && bridge.stremioRunning.length ? ` (${bridge.stremioRunning.map((p) => `${p.pid}${p.qtPlatform ? ` · ${p.qtPlatform}` : ''}`).join(', ')})` : ''}`);
+    console.log(`${color.bold}Stremio${color.reset}    ${bridge.running ? color.green + 'running' : color.dim + 'not running'}${color.reset}${bridge.stremioRunning && bridge.stremioRunning.length ? ` (${bridge.stremioRunning.map((p) => `${p.pid}${p.kind === 'flatpak' ? ' · flatpak' : ''}${p.qtPlatform ? ` · ${p.qtPlatform}` : ''}`).join(', ')})` : ''}`);
     if (!bridge.debugUp && bridge.running) console.log(`  ${color.yellow}Stremio was not started by stremio-dm launch. Run "stremio-dm restart --yes" to enable the button.${color.reset}`);
     if (bridge.injectorLogTail) console.log(`${color.dim}${bridge.injectorLogTail.trim()}${color.reset}`);
   }
@@ -574,12 +587,25 @@ async function cmdDoctor(flags) {
   const add = (name, ok, detail) => checks.push({ name, ok, detail });
   add('Node.js >= 22', Number(process.versions.node.split('.')[0]) >= 22, process.version);
   const launcherModule = require('../src/launcher');
-  const binary = launcherModule.findNativeBinary();
-  add(
-    'Stremio binary',
-    Boolean(binary),
-    binary || `not found (tried: ${launcherModule.STREMIO_BINARY_CANDIDATES.join(', ')})`,
-  );
+  const backend = launcherModule.resolveBackend(config);
+  if (backend && backend.kind === 'flatpak') {
+    add(
+      'Stremio install',
+      Boolean(backend.flatpak),
+      backend.flatpak
+        ? `Flatpak ${backend.appId} ${backend.version || ''} (${backend.engine})`.trim()
+        : `Flatpak ${backend.appId} not installed (flatpak install flathub ${backend.appId})`,
+    );
+  } else if (backend && backend.binary) {
+    add('Stremio install', true, backend.kind === 'windows' ? backend.binary : `native ${backend.binary}`);
+  } else {
+    add(
+      'Stremio install',
+      false,
+      `not found (tried native: ${launcherModule.STREMIO_BINARY_CANDIDATES.join(', ')}; ` +
+        `flatpak: ${launcherModule.FLATPAK_APP_ID})`,
+    );
+  }
   const servers = await discoverServers();
   add('Stremio streaming server', servers.length > 0, servers.map((s) => `${s.baseUrl} (${s.kind}, v${s.version})`).join(', ') || 'none found');
   const daemonUp = await isDaemonUp(config, 800);
@@ -648,11 +674,21 @@ function cmdInstall(flags) {
 
   const template = fs.readFileSync(path.join(paths.root, 'desktop', 'stremio-with-button.desktop'), 'utf8');
   const exec = `${link} launch`;
+  // For the Flatpak build, shadow Flatpak's own exported launcher
+  // (com.stremio.Stremio.desktop in the exports dir) with a user-local entry
+  // of the same name so the normal Stremio icon launches the bridge.
+  // ~/.local/share/applications takes precedence over the exports dir.
+  const backend = require('../src/launcher').resolveBackend(config);
+  const isFlatpak = Boolean(backend && backend.kind === 'flatpak');
   const entry = template
     .replace(/@EXEC_RESTART@/g, `${link} restart --yes`)
     .replace(/@EXEC@/g, exec)
-    .replace(/@ICON@/g, 'stremio-dm');
-  const desktopFile = path.join(paths.applicationsDir, 'smartcode-stremio.desktop');
+    .replace(/@ICON@/g, 'stremio-dm')
+    .replace(/@WMCLASS@/g, isFlatpak ? backend.appId : 'stremio');
+  const desktopFile = path.join(
+    paths.applicationsDir,
+    isFlatpak ? 'com.stremio.Stremio.desktop' : 'smartcode-stremio.desktop',
+  );
   fs.writeFileSync(desktopFile, entry, { mode: 0o644 });
 
   const managerTemplate = fs.readFileSync(path.join(paths.root, 'desktop', 'stremio-dm.desktop'), 'utf8');
@@ -698,7 +734,7 @@ function cmdUninstall(flags) {
   } catch {
     // ignore
   }
-  for (const name of ['smartcode-stremio.desktop', 'stremio-dm.desktop']) {
+  for (const name of ['smartcode-stremio.desktop', 'com.stremio.Stremio.desktop', 'stremio-dm.desktop']) {
     try {
       fs.rmSync(path.join(paths.applicationsDir, name), { force: true });
     } catch {

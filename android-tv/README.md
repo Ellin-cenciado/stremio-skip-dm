@@ -131,11 +131,13 @@ The official Stremio app remains installed and untouched.
 ## Phone build (Android phones)
 
 The upstream patches also support the **phone** UI. A prebuilt, side-by-side
-phone build is included:
+phone build was previously included in the repo under `build/`; the prebuilt
+APKs have since been removed (restore the phone APK from git history before
+this change, or rebuild it with the scripts above):
 
 | Item | Value |
 | --- | --- |
-| APK | `build/Stremio-Morphe-2.6.1-phone-arm64.apk` |
+| APK | `Stremio-Morphe-2.6.1-phone-arm64.apk` (removed from repo; see above) |
 | Package | `com.stremio.one.morphe` |
 | Label | Stremio Morphe |
 | Stremio version | 2.6.1 (phone UI, `com.stremio.android.MainActivity`) |
@@ -154,7 +156,7 @@ phone build is included:
 Install with ADB:
 
 ```bash
-adb install -r build/Stremio-Morphe-2.6.1-phone-arm64.apk
+adb install -r Stremio-Morphe-2.6.1-phone-arm64.apk
 ```
 
 Or copy the APK to the phone and open it (allow installs from that app).

@@ -7,6 +7,7 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const { paths, daemonUrl, readJson, writeJsonAtomic } = require('./config');
 const { ensureDaemon, spawnDetached, readPid, processAlive, stopPid, tailFile } = require('./daemon-control');
+const { parseWebKitTargets, isWebKitInspectorUiTarget } = require('./injector');
 
 const IS_WIN = process.platform === 'win32';
 
@@ -31,6 +32,93 @@ const STREMIO_BINARY_CANDIDATES = IS_WIN
 
 const STREMIO_PROCESS_NAMES = ['stremio-shell-ng.exe', 'stremio.exe'];
 const DEBUG_PORT_RANGE = { start: 9222, end: 9299 };
+const FLATPAK_APP_ID = 'com.stremio.Stremio';
+
+// The Flatpak build changed engines across releases: 4.x is the old
+// QtWebEngine (Chromium) shell, 1.x+ is the GTK4/WebKitGTK shell. Only the
+// version is needed to pick the debug-bridge variables; unknown versions
+// are treated as the current WebKitGTK build.
+function flatpakEngineForVersion(version) {
+  return /^4\./.test(String(version || '').trim()) ? 'qtwebengine' : 'webkitgtk';
+}
+
+function parseFlatpakList(text) {
+  const apps = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const parts = line.trim().split(/\t+/).filter(Boolean);
+    if (parts.length < 2) continue;
+    const [application, version] = parts;
+    if (!application || application === 'Application ID') continue;
+    apps.push({ application, version: version || '' });
+  }
+  return apps;
+}
+
+function findFlatpakApp(appId = FLATPAK_APP_ID) {
+  if (IS_WIN) return null;
+  try {
+    const output = execFileSync('flatpak', ['list', '--app', '--columns=application,version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const found = parseFlatpakList(output).find((entry) => entry.application === appId);
+    if (!found) return null;
+    return { ...found, appId, engine: flatpakEngineForVersion(found.version) };
+  } catch {
+    return null;
+  }
+}
+
+function flatpakBackendDescriptor(flatpak) {
+  const engine = (flatpak && flatpak.engine) || flatpakEngineForVersion(flatpak && flatpak.version);
+  return {
+    kind: 'flatpak',
+    appId: FLATPAK_APP_ID,
+    flatpak: flatpak || null,
+    version: (flatpak && flatpak.version) || '',
+    engine,
+    protocol: engine === 'webkitgtk' ? 'webkit' : 'cdp',
+    binary: null,
+  };
+}
+
+// Pure backend selection, split out for testing. `requested` is the
+// configured backend ('auto' | 'native' | 'flatpak').
+function selectBackend({ requested = 'auto', nativeBinary = null, flatpak = null } = {}) {
+  const wanted = String(requested || 'auto').toLowerCase();
+  if (IS_WIN) return { kind: 'windows', binary: nativeBinary, protocol: 'cdp', engine: 'webview2' };
+  if (wanted === 'native') return { kind: 'native', binary: nativeBinary, protocol: 'cdp', engine: 'qtwebengine' };
+  if (wanted === 'flatpak') return flatpakBackendDescriptor(flatpak);
+  if (nativeBinary) return { kind: 'native', binary: nativeBinary, protocol: 'cdp', engine: 'qtwebengine' };
+  if (flatpak) return flatpakBackendDescriptor(flatpak);
+  return null;
+}
+
+function resolveBackend(config = {}) {
+  return selectBackend({
+    requested: config.backend || 'auto',
+    nativeBinary: findNativeBinary(),
+    flatpak: findFlatpakApp(),
+  });
+}
+
+// Arguments for `flatpak run` that enable the debug bridge inside the
+// sandbox. Host environment variables do not reliably reach the sandbox,
+// so everything goes through --env. The WebKitGTK shell must NOT be given
+// --dev: that opens its local inspector, which suppresses the remote
+// session's Target.targetCreated events (verified against 1.3.1).
+function buildFlatpakRunArgs({ appId = FLATPAK_APP_ID, port, engine = 'webkitgtk', platform = null } = {}) {
+  const args = ['run'];
+  if (engine === 'qtwebengine') {
+    args.push(`--env=QTWEBENGINE_REMOTE_DEBUGGING=127.0.0.1:${port}`);
+    if (platform) args.push(`--env=QT_QPA_PLATFORM=${platform}`);
+  } else {
+    args.push(`--env=WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:${port}`);
+  }
+  args.push(appId);
+  return args;
+}
 
 function executableName(cmdline) {
   if (!cmdline || !cmdline.length) return '';
@@ -66,10 +154,43 @@ function listWindowsStremioProcesses() {
       if (!match) continue;
       const pid = Number(match[2]);
       if (!Number.isInteger(pid) || pid <= 0) continue;
-      results.set(pid, { pid, kind: 'native', cmdline: image, debugPort: null, qtPlatform: null });
+      results.set(pid, { pid, kind: 'native', cmdline: image, debugPort: null, debugProtocol: null, qtPlatform: null });
     }
   }
   return [...results.values()];
+}
+
+// Pure per-process classification, split out for testing. Returns null for
+// processes that are not the Stremio app itself.
+function describeStremioProcess(cmdline, environ = []) {
+  const args = Array.isArray(cmdline) ? cmdline : [];
+  if (executableName(args) !== 'stremio') return null;
+  if (args.some((arg) => /server\.js|stremio-service|stremio-runtime/.test(arg))) return null;
+  const joined = args.join(' ');
+  const kind = /\/app\//.test(joined) ? 'flatpak' : 'native';
+  let debugPort = null;
+  let debugProtocol = null;
+  let qtPlatform = null;
+  const envValue = (name) => {
+    const entry = (environ || []).find((item) => item.startsWith(`${name}=`));
+    return entry ? entry.split('=').slice(1).join('=') : null;
+  };
+  const portFrom = (value) => {
+    const match = value ? /(?:^|:)(\d+)$/.exec(value) : null;
+    return match ? Number(match[1]) : null;
+  };
+  const qtDebug = envValue('QTWEBENGINE_REMOTE_DEBUGGING');
+  const webKitDebug = envValue('WEBKIT_INSPECTOR_HTTP_SERVER') || envValue('WEBKIT_INSPECTOR_SERVER');
+  if (qtDebug && portFrom(qtDebug)) {
+    debugPort = portFrom(qtDebug);
+    debugProtocol = 'cdp';
+  } else if (webKitDebug && portFrom(webKitDebug)) {
+    debugPort = portFrom(webKitDebug);
+    debugProtocol = 'webkit';
+  }
+  const platformValue = envValue('QT_QPA_PLATFORM');
+  if (platformValue != null) qtPlatform = platformValue || 'auto';
+  return { kind, cmdline: joined, debugPort, debugProtocol, qtPlatform };
 }
 
 function findStremioProcesses() {
@@ -85,27 +206,15 @@ function findStremioProcesses() {
     const pid = Number(pidText);
     if (pid === process.pid) continue;
     const cmdline = readCmdline(pid);
-    const name = executableName(cmdline);
-    if (name !== 'stremio') continue;
-    if (cmdline.some((arg) => /server\.js|stremio-service|stremio-runtime/.test(arg))) continue;
-    const joined = cmdline.join(' ');
-    const kind = /\/app\//.test(joined) ? 'flatpak' : 'native';
-    let debugPort = null;
-    let qtPlatform = null;
+    let environ = [];
     try {
-      const environ = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-      const entry = environ.find((item) => item.startsWith('QTWEBENGINE_REMOTE_DEBUGGING='));
-      if (entry) {
-        const value = entry.split('=').slice(1).join('=');
-        const match = /(?:^|:)(\d+)$/.exec(value);
-        if (match) debugPort = Number(match[1]);
-      }
-      const platformEntry = environ.find((item) => item.startsWith('QT_QPA_PLATFORM='));
-      if (platformEntry) qtPlatform = platformEntry.split('=').slice(1).join('=') || 'auto';
+      environ = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     } catch {
-      // ignore
+      environ = [];
     }
-    results.push({ pid, kind, cmdline: joined, debugPort, qtPlatform });
+    const described = describeStremioProcess(cmdline, environ);
+    if (!described) continue;
+    results.push({ pid, ...described });
   }
   return results;
 }
@@ -125,7 +234,9 @@ function findNativeHelperProcesses() {
     const cmdline = readCmdline(pid);
     const joined = cmdline.join(' ');
     if (!joined) continue;
-    if (/\/opt\/stremio\/node(?:\s|$)/.test(joined) && /\/opt\/stremio\/server\.js/.test(joined)) {
+    // Streaming server: native /opt/stremio/server.js or the Flatpak's
+    // /app/libexec/stremio/server.js, both run under a bundled node.
+    if (executableName(cmdline) === 'node' && /\/stremio\/server\.js(?:\s|$)/.test(joined)) {
       results.push({ pid, kind: 'server', cmdline: joined });
       continue;
     }
@@ -159,21 +270,38 @@ async function probeDebugPort(port, timeoutMs = 1500, { trusted = false } = {}) 
     const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) return null;
-    const data = await response.json();
-    let targets = [];
-    try {
-      const listResponse = await fetch(`http://127.0.0.1:${port}/json`, {
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (listResponse.ok) {
-        const parsed = await listResponse.json();
-        if (Array.isArray(parsed)) targets = parsed;
+    if (response.ok) {
+      const data = await response.json();
+      let targets = [];
+      try {
+        const listResponse = await fetch(`http://127.0.0.1:${port}/json`, {
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (listResponse.ok) {
+          const parsed = await listResponse.json();
+          if (Array.isArray(parsed)) targets = parsed;
+        }
+      } catch {
+        // the version endpoint is enough when the target list is slow
       }
-    } catch {
-      // the version endpoint is enough when the target list is slow
+      return { port, version: data, targets, stremio: isStremioDebugInfo(data, targets, { trusted }), protocol: 'cdp' };
     }
-    return { port, version: data, targets, stremio: isStremioDebugInfo(data, targets, { trusted }) };
+  } catch {
+    // fall through to the WebKit probe: a WebKitGTK inspector port 404s /json/*
+  }
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    const html = await response.text();
+    if (!/Inspectable targets|Remote inspector|\/socket\//.test(html)) return null;
+    const targets = parseWebKitTargets(html, '127.0.0.1', port)
+      .filter((target) => !isWebKitInspectorUiTarget(target))
+      .map((target) => ({ ...target, type: 'page' }));
+    const stremio =
+      isStremioDebugInfo({}, targets, { trusted }) || /stremio/i.test(html) || (trusted && targets.length > 0);
+    return { port, version: { Browser: 'WebKitGTK' }, targets, stremio, protocol: 'webkit' };
   } catch {
     return null;
   }
@@ -234,8 +362,10 @@ function resolveStremioPlatform(config) {
   return null;
 }
 
-function writeDebugInfo(port) {
-  writeJsonAtomic(paths.debugFile, { port, startedAt: Date.now(), pid: process.pid });
+function writeDebugInfo(port, protocol = null) {
+  const info = { port, startedAt: Date.now(), pid: process.pid };
+  if (protocol) info.protocol = protocol;
+  writeJsonAtomic(paths.debugFile, info);
 }
 
 function readDebugInfo() {
@@ -268,9 +398,25 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function stopFlatpakApp(appId = FLATPAK_APP_ID) {
+  try {
+    execFileSync('flatpak', ['kill', appId], { stdio: 'ignore', timeout: 10_000, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function terminateStremioProcesses(processes, { logger } = {}) {
   const pids = processes.map((process) => process.pid).filter((pid) => processAlive(pid));
   if (!pids.length) return [];
+  if (!IS_WIN && processes.some((entry) => entry.kind === 'flatpak')) {
+    // Ask Flatpak to stop the sandbox cleanly (this also takes down its
+    // WebKit/network helper processes); signal fallback below covers the rest.
+    stopFlatpakApp();
+    const flatpakDeadline = Date.now() + 5000;
+    while (Date.now() < flatpakDeadline && pids.some((pid) => processAlive(pid))) await delay(200);
+  }
   if (IS_WIN) {
     for (const pid of pids) {
       try {
@@ -308,24 +454,44 @@ async function terminateStremioProcesses(processes, { logger } = {}) {
 
 function injectorIsRunning() {
   const pid = readPid(paths.injectorPidFile);
-  if (!pid || !processAlive(pid)) return { pid, running: false, port: null };
+  if (!pid || !processAlive(pid)) return { pid, running: false, port: null, protocol: null };
   if (IS_WIN) {
     // No /proc on Windows; the injector always follows the current bridge port.
     const info = readDebugInfo();
-    return { pid, running: true, port: info && info.port ? Number(info.port) : null };
+    return {
+      pid,
+      running: true,
+      port: info && info.port ? Number(info.port) : null,
+      protocol: (info && info.protocol) || null,
+    };
   }
   const cmdline = readCmdline(pid).join(' ');
-  if (!/stremio-dm(?:\.js)?\s+inject/.test(cmdline)) return { pid, running: false, port: null };
-  const index = cmdline.indexOf('--port');
-  const port = index >= 0 ? Number((cmdline.slice(index + 6).trim().split(/\s+/)[0] || '')) : null;
-  return { pid, running: true, port: Number.isInteger(port) ? port : null };
+  if (!/stremio-dm(?:\.js)?\s+inject/.test(cmdline)) return { pid, running: false, port: null, protocol: null };
+  const flagValue = (flag) => {
+    const index = cmdline.indexOf(flag);
+    if (index < 0) return null;
+    const value = cmdline.slice(index + flag.length).trim().split(/\s+/)[0] || '';
+    return value.replace(/^['"]|['"]$/g, '') || null;
+  };
+  const portValue = flagValue('--port');
+  const port = portValue ? Number(portValue) : null;
+  return { pid, running: true, port: Number.isInteger(port) ? port : null, protocol: flagValue('--protocol') };
 }
 
-async function ensureInjector({ port, daemon, logger }) {
+async function ensureInjector({ port, daemon, logger, protocol = null }) {
   const status = injectorIsRunning();
-  if (status.running && status.port === port) return { started: false, pid: status.pid };
-  if (status.running && status.port !== port) {
-    if (logger) logger.info(`Restarting injector: was on port ${status.port}, now ${port}`);
+  const wantedProtocol = protocol || 'auto';
+  // A pre-protocol injector (no --protocol flag) speaks auto/CDP only; treat a
+  // missing flag as a mismatch when a specific protocol is wanted.
+  const protocolMatches =
+    status.protocol != null ? status.protocol === wantedProtocol : wantedProtocol === 'auto' || wantedProtocol === 'cdp';
+  if (status.running && status.port === port && protocolMatches) return { started: false, pid: status.pid };
+  if (status.running) {
+    if (logger) {
+      logger.info(
+        `Restarting injector: was on port ${status.port} (${status.protocol || 'cdp'}), now ${port} (${wantedProtocol})`,
+      );
+    }
     stopPid(status.pid, 'SIGTERM');
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline && processAlive(status.pid)) {
@@ -334,10 +500,10 @@ async function ensureInjector({ port, daemon, logger }) {
     if (processAlive(status.pid)) stopPid(status.pid, 'SIGKILL');
   }
   const child = spawnDetached(
-    [paths.binFile, 'inject', '--port', String(port), '--daemon', daemon],
+    [paths.binFile, 'inject', '--port', String(port), '--protocol', wantedProtocol, '--daemon', daemon],
     { logFile: paths.injectorLogFile },
   );
-  if (logger) logger.info(`Started download-button injector (pid ${child.pid}) on DevTools port ${port}`);
+  if (logger) logger.info(`Started download-button injector (pid ${child.pid}) on DevTools port ${port} (${wantedProtocol})`);
   return { started: true, pid: child.pid };
 }
 
@@ -372,20 +538,45 @@ function raiseStremioWindow(pid) {
   }
 }
 
+function bridgeNameForBackend(backend) {
+  if (IS_WIN) return 'WebView2';
+  if (backend && backend.kind === 'flatpak') return backend.engine === 'webkitgtk' ? 'WebKit inspector' : 'QtWebEngine';
+  return 'QtWebEngine';
+}
+
+function backendUnavailableError(backend, requested) {
+  const wanted = String(requested || (backend && backend.kind) || 'auto').toLowerCase();
+  if (wanted === 'flatpak' || (backend && backend.kind === 'flatpak')) {
+    return new Error(
+      `The Stremio Flatpak (${FLATPAK_APP_ID}) is not installed, or the flatpak command is not available. ` +
+        `Install it with: flatpak install flathub ${FLATPAK_APP_ID}`,
+    );
+  }
+  if (wanted === 'native' || IS_WIN) {
+    return new Error(`Could not find the Stremio binary. Tried: ${STREMIO_BINARY_CANDIDATES.join(', ')}`);
+  }
+  return new Error(
+    `Could not find Stremio. Tried the native binary (${STREMIO_BINARY_CANDIDATES.join(', ')}) ` +
+      `and the Flatpak (${FLATPAK_APP_ID}: flatpak install flathub ${FLATPAK_APP_ID}).`,
+  );
+}
+
 async function launch({ config, logger, restart = false, restartIfNeeded = false, wait = true } = {}) {
   await ensureDaemon(config, { logger });
   const daemon = daemonUrl(config);
+  const backend = resolveBackend(config);
 
   const existingDebug = await findExistingDebug();
   const processes = findStremioProcesses();
   const nativeProcesses = processes.filter((entry) => entry.kind === 'native');
   const effectiveRestart =
-    restart || (restartIfNeeded && !existingDebug.length && nativeProcesses.length > 0);
+    restart || (restartIfNeeded && !existingDebug.length && processes.length > 0);
 
   if (existingDebug.length && !effectiveRestart) {
     const debug = existingDebug[0];
-    writeDebugInfo(debug.port);
-    const injector = await ensureInjector({ port: debug.port, daemon, logger });
+    const protocol = debug.protocol || (backend && backend.protocol) || 'auto';
+    writeDebugInfo(debug.port, protocol);
+    const injector = await ensureInjector({ port: debug.port, daemon, logger, protocol });
     await refreshDaemonLocator(daemon);
     raiseStremioWindow(nativeProcesses.length ? nativeProcesses[0].pid : null);
     // Do not spawn a second Stremio just to raise the existing window: depending
@@ -394,27 +585,31 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
     return {
       action: 'already-running',
       debugPort: debug.port,
+      protocol,
+      backend: backend ? backend.kind : null,
+      engine: backend ? backend.engine || null : null,
+      flatpakAppId: backend && backend.kind === 'flatpak' ? backend.appId : null,
       daemon,
       injector,
       message: `Stremio already has the download bridge on port ${debug.port}.`,
     };
   }
 
-  if (nativeProcesses.length && !effectiveRestart) {
-    const pidList = nativeProcesses.map((entry) => entry.pid).join(', ');
+  if (processes.length && !effectiveRestart) {
+    const pidList = processes.map((entry) => entry.pid).join(', ');
     throw new Error(
-      `Stremio is already running (pid ${pidList}) without the ${IS_WIN ? 'WebView2' : 'QtWebEngine'} debug bridge. ` +
+      `Stremio is already running (pid ${pidList}) without the ${bridgeNameForBackend(backend)} debug bridge. ` +
         'Close Stremio and launch it again with "stremio-dm launch", or run "stremio-dm restart --yes".',
     );
   }
 
   const helpers = findNativeHelperProcesses();
-  if (nativeProcesses.length && effectiveRestart) {
-    logger.warn(`Restarting Stremio to enable the download bridge: ${nativeProcesses.map((entry) => entry.pid).join(', ')}`);
-    await terminateStremioProcesses([...nativeProcesses, ...helpers], { logger });
+  if (processes.length && effectiveRestart) {
+    logger.warn(`Restarting Stremio to enable the download bridge: ${processes.map((entry) => entry.pid).join(', ')}`);
+    await terminateStremioProcesses([...processes, ...helpers], { logger });
     for (const leftover of findNativeHelperProcesses()) stopPid(leftover.pid, 'SIGKILL');
     if (IS_WIN) await delay(1500);
-  } else if (!nativeProcesses.length && helpers.length) {
+  } else if (!processes.length && helpers.length) {
     logger.warn(
       `Cleaning up stale Stremio helper process(es): ${helpers.map((entry) => `${entry.pid} (${entry.kind})`).join(', ')}`,
     );
@@ -422,42 +617,59 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
     for (const leftover of findNativeHelperProcesses()) stopPid(leftover.pid, 'SIGKILL');
   }
 
-  const binary = findNativeBinary();
-  if (!binary) {
-    throw new Error(`Could not find the Stremio binary. Tried: ${STREMIO_BINARY_CANDIDATES.join(', ')}`);
+  if (!backend || (backend.kind === 'flatpak' && !backend.flatpak) || (backend.kind !== 'flatpak' && !backend.binary)) {
+    throw backendUnavailableError(backend, config.backend);
   }
+  const binary = backend.kind === 'flatpak' ? null : backend.binary;
   const port = await chooseDebugPort(config.debugPort);
-  writeDebugInfo(port);
+  writeDebugInfo(port, backend.protocol);
 
-  const env = { ...process.env };
-  if (IS_WIN) {
-    // Stremio's Windows shell renders with WebView2; this makes its Chromium
-    // DevTools endpoint available on localhost.
-    env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${port}`;
-    delete env.QTWEBENGINE_REMOTE_DEBUGGING;
-    delete env.QT_QPA_PLATFORM;
-    delete env.QT_WAYLAND_RECONNECT;
+  let child;
+  let launchedAs;
+  if (backend.kind === 'flatpak') {
+    const platform =
+      backend.engine === 'qtwebengine' ? resolveStremioPlatform(config) : null;
+    const args = buildFlatpakRunArgs({ appId: backend.appId, port, engine: backend.engine, platform });
+    child = spawn('flatpak', args, {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env },
+      cwd: paths.home,
+    });
+    launchedAs = `flatpak run ${backend.appId}${backend.version ? ` (${backend.version})` : ''}`;
   } else {
-    env.QTWEBENGINE_REMOTE_DEBUGGING = `127.0.0.1:${port}`;
-    env.QT_WAYLAND_RECONNECT = process.env.QT_WAYLAND_RECONNECT || '1';
-    // These are set by the agent/headless tooling on this machine, but a normal
-    // KDE launch does not have them. Forcing EGL to Wayland can make Qt's
-    // embedded libmpv render context produce a white video surface.
-    delete env.EGL_PLATFORM;
-    delete env.GDK_BACKEND;
-    const platform = resolveStremioPlatform(config);
-    if (platform) env.QT_QPA_PLATFORM = platform;
-    else delete env.QT_QPA_PLATFORM;
+    const env = { ...process.env };
+    if (IS_WIN) {
+      // Stremio's Windows shell renders with WebView2; this makes its Chromium
+      // DevTools endpoint available on localhost.
+      env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${port}`;
+      delete env.QTWEBENGINE_REMOTE_DEBUGGING;
+      delete env.QT_QPA_PLATFORM;
+      delete env.QT_WAYLAND_RECONNECT;
+    } else {
+      env.QTWEBENGINE_REMOTE_DEBUGGING = `127.0.0.1:${port}`;
+      env.QT_WAYLAND_RECONNECT = process.env.QT_WAYLAND_RECONNECT || '1';
+      // These are set by the agent/headless tooling on this machine, but a normal
+      // KDE launch does not have them. Forcing EGL to Wayland can make Qt's
+      // embedded libmpv render context produce a white video surface.
+      delete env.EGL_PLATFORM;
+      delete env.GDK_BACKEND;
+      const platform = resolveStremioPlatform(config);
+      if (platform) env.QT_QPA_PLATFORM = platform;
+      else delete env.QT_QPA_PLATFORM;
+    }
+    delete env.WEBKIT_INSPECTOR_HTTP_SERVER;
+    delete env.WEBKIT_INSPECTOR_SERVER;
+    child = spawn(binary, [], {
+      detached: true,
+      stdio: 'ignore',
+      env,
+      cwd: path.dirname(binary),
+    });
+    launchedAs = binary;
   }
-
-  const child = spawn(binary, [], {
-    detached: true,
-    stdio: 'ignore',
-    env,
-    cwd: path.dirname(binary),
-  });
   child.unref();
-  logger.info(`Launched ${binary} (pid ${child.pid}) with DevTools on 127.0.0.1:${port}`);
+  logger.info(`Launched ${launchedAs} (pid ${child.pid}) with DevTools on 127.0.0.1:${port} (${backend.protocol})`);
 
   let started = null;
   if (wait) {
@@ -469,13 +681,17 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
       );
     }
   }
-  const injector = await ensureInjector({ port, daemon, logger });
+  const injector = await ensureInjector({ port, daemon, logger, protocol: backend.protocol });
   await refreshDaemonLocator(daemon);
   return {
     action: 'launched',
     pid: child.pid,
-    binary,
+    binary: backend.kind === 'flatpak' ? launchedAs : binary,
+    backend: backend.kind,
+    engine: backend.engine || null,
+    flatpakAppId: backend.kind === 'flatpak' ? backend.appId : null,
     debugPort: port,
+    protocol: backend.protocol,
     daemon,
     injector,
     message: `Stremio started with the download bridge on 127.0.0.1:${port}.`,
@@ -503,6 +719,7 @@ async function getBridgeStatus(config) {
     running: processes.length > 0,
     debugPort: port,
     debugUp,
+    protocol: (probe && probe.protocol) || (debug && debug.protocol) || null,
     injectorRunning: injector.running,
     injectorPid: injector.pid,
     injectorLogTail,
@@ -519,7 +736,9 @@ function stopInjector() {
 module.exports = {
   STREMIO_BINARY_CANDIDATES,
   DEBUG_PORT_RANGE,
+  FLATPAK_APP_ID,
   findStremioProcesses,
+  describeStremioProcess,
   findNativeHelperProcesses,
   isStremioDebugInfo,
   probeDebugPort,
@@ -527,6 +746,13 @@ module.exports = {
   chooseDebugPort,
   resolveStremioPlatform,
   findExistingDebug,
+  flatpakEngineForVersion,
+  parseFlatpakList,
+  findFlatpakApp,
+  selectBackend,
+  resolveBackend,
+  buildFlatpakRunArgs,
+  stopFlatpakApp,
   spawn,
   launch,
   getBridgeStatus,

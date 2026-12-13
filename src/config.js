@@ -63,6 +63,9 @@ const DEFAULTS = Object.freeze({
   debugPort: 9222,
   // auto | wayland | xcb. "auto" lets Qt choose, as a normal KDE launch would.
   stremioPlatform: 'auto',
+  // auto | native | flatpak. "auto" prefers a native /usr/bin/stremio install
+  // and falls back to the com.stremio.Stremio Flatpak.
+  backend: 'auto',
   autoStartInjector: true,
   theme: 'dark',
 });
@@ -106,6 +109,8 @@ function loadConfig(overrides = {}) {
     Number(config.requestInactivityTimeoutSec) || DEFAULTS.requestInactivityTimeoutSec,
   );
   config.debugPort = Number(config.debugPort) || DEFAULTS.debugPort;
+  if (!['auto', 'native', 'flatpak'].includes(String(config.backend || '').toLowerCase())) config.backend = 'auto';
+  else config.backend = String(config.backend).toLowerCase();
   config.downloadDir = path.resolve(String(config.downloadDir || DEFAULTS.downloadDir).replace(/^~(?=$|\/)/, homeDir));
   config.host = config.host || DEFAULTS.host;
   if (config.serverUrl) config.serverUrl = String(config.serverUrl).replace(/\/+$/, '');

@@ -8,7 +8,7 @@ Exec=@EXEC@
 Icon=@ICON@
 Terminal=false
 Categories=AudioVideo;Video;Player;TV;
-StartupWMClass=stremio
+StartupWMClass=@WMCLASS@
 X-KDE-StartupNotify=true
 Actions=RestartWithBridge;
 

@@ -85,11 +85,15 @@ troubleshooting and restoring original shortcuts.
 
 ## Linux requirements
 
-- Linux with the **native QtWebEngine build** of Stremio at `/usr/bin/stremio`
-  (the Flatpak/WebKit build is not supported for injection).
+- Linux with Stremio installed either as the **native QtWebEngine build** at
+  `/usr/bin/stremio`, or as the **Flatpak** `com.stremio.Stremio` from Flathub.
+  The launcher auto-detects which one is present (native wins when both are
+  installed; force one with `--backend native|flatpak`, see below).
 - Node.js **22 or newer** (`/usr/bin/node` is fine). No `npm install` is needed.
 - Stremio must be started through `stremio-dm launch` (or the installed desktop
-  entry) so that the QtWebEngine DevTools bridge is enabled.
+  entry) so that the debug bridge is enabled. For the Flatpak build the
+  launcher runs `flatpak run` with WebKit's HTTP inspector server enabled
+  (`WEBKIT_INSPECTOR_HTTP_SERVER`) instead of the QtWebEngine variable.
 - On Wayland, XWayland must be available. `stremio-dm` launches Stremio through
   XWayland by default because Stremio's embedded libmpv can render a **white video
   surface** under a native Qt Wayland context (audio keeps playing, and the picture
@@ -106,7 +110,9 @@ This installs:
 
 - `~/.local/bin/stremio-dm` (CLI)
 - `~/.local/share/applications/smartcode-stremio.desktop` — the normal **Stremio**
-  launcher, now pointing at `stremio-dm launch`
+  launcher, now pointing at `stremio-dm launch`. With the Flatpak build selected
+  it is installed as `com.stremio.Stremio.desktop` instead, shadowing Flatpak's
+  exported launcher so the usual **Stremio** icon gets the bridge.
 - `~/.local/share/applications/stremio-dm.desktop` — the dashboard
 - `~/.local/share/icons/hicolor/scalable/apps/stremio-dm.svg`
 
@@ -121,7 +127,15 @@ The launcher enables a local DevTools port and starts the injector automatically
 
 > If you normally start Stremio from a custom panel/desktop shortcut, change its
 > command to `stremio-dm launch` (or use the installed **Stremio** entry).
-> Starting `/usr/bin/stremio` directly bypasses the download bridge.
+> Starting `/usr/bin/stremio` (or `flatpak run com.stremio.Stremio`) directly
+> bypasses the download bridge.
+
+Both installs can coexist. The backend used at launch time is auto-detected
+(native first), or pinned with `--backend native|flatpak` — for example
+`stremio-dm launch --backend flatpak`, or persistently in
+`~/.config/stremio-dm/config.json` as `"backend": "flatpak"`. The Flatpak
+app-id, version and engine (WebKitGTK for 1.x, QtWebEngine for legacy 4.x)
+are detected from `flatpak list`.
 
 ## Usage
 
@@ -193,7 +207,8 @@ stremio-dm files 'magnet:?xt=urn:btih:…'
 stremio-dm servers
 ```
 
-Global options: `--port`, `--server`, `--dir`, `--debug-port`, `--json`, `--out`.
+Global options: `--port`, `--server`, `--dir`, `--debug-port`, `--backend`
+(auto/native/flatpak), `--json`, `--out`.
 
 ## Android TV (patched Stremio)
 
@@ -217,9 +232,11 @@ See [android-tv/README.md](android-tv/README.md) for APK acquisition, supported
 versions (1.6.12, 1.10.4, 1.12.0), side-by-side details and the on-TV setup.
 The patch bundle is downloaded from its upstream GPLv3 project.
 
-A side-by-side **Android phone** build is also included:
-`build/Stremio-Morphe-2.6.1-phone-arm64.apk` (`com.stremio.one.morphe`, phone UI,
-arm64-v8a). It is patched from Stremio phone **2.6.1**, which is outside the
+A side-by-side **Android phone** build (`com.stremio.one.morphe`, phone UI,
+arm64-v8a) was previously shipped as a prebuilt APK under `build/`; the
+prebuilt APKs have been removed from the repo (the TV APK is published as the
+`v1.10.4-morphe` release asset, and the phone APK remains in git history
+before this change). It is patched from Stremio phone **2.6.1**, which is outside the
 upstream tested list (2.4.0/2.5.0), and was smoke-tested on a Moto G32; see
 [android-tv/README.md#phone-build-android-phones](android-tv/README.md#phone-build-android-phones)
 for the disclaimer and install steps.
@@ -227,7 +244,7 @@ for the disclaimer and install steps.
 ## How it works (Linux)
 
 ```
-Stremio (QtWebEngine)
+Stremio (QtWebEngine / WebKitGTK)
   └─ right-click handler injected with the DevTools protocol
        └─ Runtime binding ──► injector (Node)
                                 └─ POST /api/streams/download ──► daemon
@@ -235,14 +252,33 @@ Stremio (QtWebEngine)
                                                                      └─ infoHash: Stremio streaming server /<ih>/<idx>
 ```
 
-- The launcher starts `/usr/bin/stremio` with
-  `QTWEBENGINE_REMOTE_DEBUGGING=127.0.0.1:<port>` and writes the port to
-  `~/.local/state/stremio-dm/debug.json`.
+- The launcher starts the detected Stremio build with a loopback debug port
+  and writes the port to `~/.local/state/stremio-dm/debug.json`. Native and
+  legacy (4.x) Flatpak builds get `QTWEBENGINE_REMOTE_DEBUGGING=127.0.0.1:<port>`
+  (passed to the sandbox with `flatpak run --env=...`); the current (1.x)
+  Flatpak shell is GTK4/WebKitGTK and gets
+  `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:<port>` instead. The current Flatpak
+  is launched **without** its `--dev` flag: that opens WebKit's local inspector
+  window, which suppresses the remote session's `Target.targetCreated` events
+  the injector needs to attach.
 - `stremio-dm inject` connects to the page through the DevTools protocol,
   installs the userscript with `Page.addScriptToEvaluateOnNewDocument` and adds a
   `Runtime.addBinding` bridge. The userscript never needs to make cross-origin HTTP
   requests: it sends a message over the binding, and the injector forwards it to the
   daemon.
+- WebKit's inspector protocol differs from Chromium's in two ways the injector
+  adapts to: the page is a *multiplexing* target, so commands are wrapped in
+  `Target.sendMessageToTarget` for the page sub-target announced by
+  `Target.targetCreated` (targets are discovered from the HTML listing at
+  `GET /`, there is no `/json` endpoint); and there is no `Runtime.addBinding`,
+  so script injection uses `Page.setBootstrapScript` and page→injector messages
+  are drained by polling a userscript outbox with `Runtime.evaluate`. Replies
+  still travel over the injector, so the page never gets daemon access.
+- The Flatpak build shares the host network namespace (`--share=network` in its
+  manifest), so its loopback debug port and its streaming server on
+  `127.0.0.1:11470-11490` are reachable from the host-side daemon exactly like
+  the native build. Removing that permission (e.g. with a Flatpak override)
+  breaks both the bridge and torrent downloads.
 - The right-click menu reuses Stremio's own `contextMenu` Angular service, so it
   looks native and gets the same styling and dismissal behaviour.
 - Stream data is read from the Angular scope (`streamItem.stream`): `url`,
@@ -307,8 +343,19 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   usually refers to a specific release. Try a different release of the same
   episode; the button uses the player's actual position.
 - **Orphaned servers after a restart**: `stremio-dm launch` cleans up stale
-  `/opt/stremio/server.js` and `QtWebEngineProcess` children automatically when no
-  native Stremio app is running, and `restart` cleans up the old app's children.
+  `/opt/stremio/server.js` (or the Flatpak's `/app/libexec/stremio/server.js`)
+  and `QtWebEngineProcess` children automatically when no Stremio app is
+  running, and `restart` cleans up the old app's children. For the Flatpak,
+  `restart` stops the sandbox with `flatpak kill com.stremio.Stremio` first;
+  if a Flatpak Stremio is stuck, `flatpak kill com.stremio.Stremio` and then
+  `stremio-dm launch` recovers it.
+- **Flatpak: bridge does not come up**: make sure you did not remove network
+  access (`flatpak override --show com.stremio.Stremio` should not unshare the
+  network), and check `stremio-dm doctor` reports the Flatpak backend. Stremio's
+  own logs live under `~/.var/app/com.stremio.Stremio/`. If you have both a
+  native and a Flatpak install, pin the one you use with
+  `stremio-dm launch --backend flatpak` (the stock Flatpak icon bypasses the
+  bridge until the installer's shadowing desktop entry is used).
 
 ## Limitations
 
@@ -316,8 +363,11 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   and direct/debrid file URLs. A transcoded HLS row will show a clear error.
 - YouTube streams (`ytId`) are not supported.
 - External-only rows (`externalUrl` with no playable source) cannot be downloaded.
-- The download bridge requires the QtWebEngine build. The Flatpak build uses
-  WebKitGTK and is not supported.
+- The Flatpak bridge needs the app's `--share=network` permission (loopback
+  debug port and streaming server). It also relies on WebKitGTK answering
+  `Target.targetCreated` to remote inspector clients; if a future shell build
+  opens its local inspector instead, launch reports that the DevTools endpoint
+  did not appear (see Troubleshooting).
 - Debrid resolve URLs can expire. A paused download resumed much later may need a
   fresh job if the provider rejects the old URL.
 - Stremio's streaming server applies its own bandwidth limits to torrent downloads.
@@ -334,13 +384,15 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
 
 - The daemon binds to `127.0.0.1` only and rejects non-local `Host` headers and
   foreign browser origins.
-- The QtWebEngine DevTools port is also bound to `127.0.0.1`, but it has no
+- The DevTools/inspector port (QtWebEngine's, WebView2's, or WebKitGTK's HTTP
+  inspector server for the Flatpak) is also bound to `127.0.0.1`, but it has no
   authentication. While Stremio is running through the launcher, any local process
   that can connect to that port can control the Stremio page. This is the same
-  trade-off as running any QtWebEngine app with remote debugging enabled; close
+  trade-off as running any of those apps with remote debugging enabled; close
   Stremio when you do not need the download button.
-- The injector uses a CDP binding rather than page-level HTTP, so the remote
-  Stremio page never receives a token or access to the local API.
+- The injector uses a protocol binding (or, on WebKit, injector-mediated
+  polling) rather than page-level HTTP, so the remote Stremio page never
+  receives a token or access to the local API.
 
 ## Uninstall (Linux)
 
