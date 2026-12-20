@@ -44,29 +44,35 @@ test('parseFlatpakList parses application/version columns', () => {
 
 test('selectBackend prefers native in auto mode and falls back to Flatpak', () => {
   const flatpak = { appId: FLATPAK_APP_ID, version: '1.3.1', engine: 'webkitgtk' };
-  const native = selectBackend({ requested: 'auto', nativeBinary: '/usr/bin/stremio', flatpak });
+  const linux = { platform: 'linux' };
+  const native = selectBackend({ requested: 'auto', nativeBinary: '/usr/bin/stremio', flatpak, ...linux });
   assert.equal(native.kind, 'native');
   assert.equal(native.protocol, 'cdp');
 
-  const fromFlatpak = selectBackend({ requested: 'auto', nativeBinary: null, flatpak });
+  const fromFlatpak = selectBackend({ requested: 'auto', nativeBinary: null, flatpak, ...linux });
   assert.equal(fromFlatpak.kind, 'flatpak');
   assert.equal(fromFlatpak.engine, 'webkitgtk');
   assert.equal(fromFlatpak.protocol, 'webkit');
 
-  assert.equal(selectBackend({ requested: 'auto' }), null);
+  assert.equal(selectBackend({ requested: 'auto', ...linux }), null);
 
-  const explicitFlatpak = selectBackend({ requested: 'flatpak', nativeBinary: '/usr/bin/stremio', flatpak });
+  const explicitFlatpak = selectBackend({ requested: 'flatpak', nativeBinary: '/usr/bin/stremio', flatpak, ...linux });
   assert.equal(explicitFlatpak.kind, 'flatpak');
 
-  const explicitNative = selectBackend({ requested: 'native', nativeBinary: null, flatpak });
+  const explicitNative = selectBackend({ requested: 'native', nativeBinary: null, flatpak, ...linux });
   assert.equal(explicitNative.kind, 'native');
   assert.equal(explicitNative.binary, null);
 
   const legacyQt = selectBackend({
     requested: 'flatpak',
     flatpak: { appId: FLATPAK_APP_ID, version: '4.4.168', engine: 'qtwebengine' },
+    ...linux,
   });
   assert.equal(legacyQt.protocol, 'cdp');
+
+  const windows = selectBackend({ requested: 'flatpak', nativeBinary: 'C:\\Stremio\\stremio-shell-ng.exe', platform: 'win32' });
+  assert.equal(windows.kind, 'windows');
+  assert.equal(windows.engine, 'webview2');
 });
 
 test('buildFlatpakRunArgs enables the right bridge per engine, without --dev', () => {

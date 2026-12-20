@@ -7,7 +7,7 @@
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.4.1') return;
+    if (window.__stremioDm.version === '1.4.2') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -17,7 +17,7 @@
     }
   }
 
-  var VERSION = '1.4.1';
+  var VERSION = '1.4.2';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
@@ -717,34 +717,82 @@
     }
   }
 
-  // The Linux (Flatpak) shell also plays through native mpv, but its
-  // preload script exposes the shell IPC directly as window.ipc (with a
-  // window.qt.webChannelTransport.send shim). Messages to the shell are
-  // {type:6, args:[name, data]}; mpv property changes come back as
+  // Native shells also play through native mpv. Their preload script exposes
+  // the shell channel directly: window.ipc on Linux Flatpak, window.chrome.webview
+  // on Windows WebView2 (with a window.qt.webChannelTransport.send shim added
+  // by shell 5.x). Messages to the shell are {type:6, args:[name, data]}; mpv
+  // property changes come back as
   // {type:1, object:'transport', args:['mpv-prop-change', {name, data}]}.
   // This is the fallback transport when the React-tree transport below
   // cannot be found.
-  var ipcShell = { registered: false, listener: null };
+  var ipcShell = { registered: false, listener: null, source: null, sendFn: null };
 
-  function sendIpcToShell(name, data) {
-    var message = JSON.stringify({ type: 6, args: data === undefined ? [name] : [name, data] });
+  function findIpcShellChannel() {
     try {
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {
-        window.ipc.postMessage(message);
-        return true;
+      if (
+        window.ipc &&
+        typeof window.ipc.postMessage === 'function' &&
+        typeof window.ipc.addEventListener === 'function'
+      ) {
+        return {
+          source: window.ipc,
+          send: function (message) {
+            window.ipc.postMessage(message);
+          },
+        };
       }
     } catch (error) {
-      // try the qt shim below
+      // try the next channel
     }
     try {
-      if (window.qt && window.qt.webChannelTransport && typeof window.qt.webChannelTransport.send === 'function') {
-        window.qt.webChannelTransport.send(message);
-        return true;
+      var webview = window.chrome && window.chrome.webview;
+      if (!webview || typeof webview.addEventListener !== 'function') return null;
+      if (typeof webview.postMessage === 'function') {
+        return {
+          source: webview,
+          send: function (message) {
+            webview.postMessage(message);
+          },
+        };
+      }
+      if (
+        window.qt &&
+        window.qt.webChannelTransport &&
+        typeof window.qt.webChannelTransport.send === 'function'
+      ) {
+        return {
+          source: webview,
+          send: function (message) {
+            window.qt.webChannelTransport.send(message);
+          },
+        };
       }
     } catch (error) {
       // no shell channel
     }
-    return false;
+    return null;
+  }
+
+  function sendIpcToShell(name, data) {
+    // WebView2 (and the web app's own shell transport) expects the request id;
+    // messages without it are ignored by shell 5.x on Windows.
+    var message = JSON.stringify({ id: 0, type: 6, args: data === undefined ? [name] : [name, data] });
+    if (ipcShell.sendFn) {
+      try {
+        ipcShell.sendFn(message);
+        return true;
+      } catch (error) {
+        // retry the detected channel below
+      }
+    }
+    var channel = findIpcShellChannel();
+    if (!channel) return false;
+    try {
+      channel.send(message);
+      return true;
+    } catch (error) {
+      return false;
+    }
   }
 
   function handleIpcMessage(event) {
@@ -763,15 +811,21 @@
   }
 
   function ensureIpcShellTransport() {
-    if (!window.ipc || typeof window.ipc.addEventListener !== 'function') return null;
-    if (!ipcShell.registered) {
+    var channel = findIpcShellChannel();
+    if (!channel) return null;
+    if (!ipcShell.registered || ipcShell.source !== channel.source) {
+      ipcShell.registered = false;
+      ipcShell.source = channel.source;
+      ipcShell.sendFn = channel.send;
       ipcShell.listener = handleIpcMessage;
       try {
-        window.ipc.addEventListener('message', ipcShell.listener);
+        channel.source.addEventListener('message', ipcShell.listener);
         ipcShell.registered = true;
       } catch (error) {
         ipcShell.registered = false;
         ipcShell.listener = null;
+        ipcShell.source = null;
+        ipcShell.sendFn = null;
         return null;
       }
     }
@@ -1244,19 +1298,22 @@
     document.removeEventListener('contextmenu', onContextMenu, true);
     bridgeOutbox.length = 0;
     try {
+      var shellSource = ipcShell.source || window.ipc;
       if (
         ipcShell.registered &&
-        window.ipc &&
-        typeof window.ipc.removeEventListener === 'function' &&
+        shellSource &&
+        typeof shellSource.removeEventListener === 'function' &&
         ipcShell.listener
       ) {
-        window.ipc.removeEventListener('message', ipcShell.listener);
+        shellSource.removeEventListener('message', ipcShell.listener);
       }
     } catch (error) {
       // the shell may already be closed
     }
     ipcShell.registered = false;
     ipcShell.listener = null;
+    ipcShell.source = null;
+    ipcShell.sendFn = null;
     try {
       if (shellPlayer && shellPlayer.transport && typeof shellPlayer.transport.off === 'function') {
         shellPlayer.transport.off('mpv-prop-change', handleShellProp);

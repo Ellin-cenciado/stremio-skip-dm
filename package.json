@@ -1,6 +1,6 @@
 {
   "name": "stremio-download-manager",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Download manager and Skip Intro overlay for the Stremio desktop app",
   "private": true,
   "type": "commonjs",

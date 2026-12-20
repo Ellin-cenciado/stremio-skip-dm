@@ -85,9 +85,9 @@ function flatpakBackendDescriptor(flatpak) {
 
 // Pure backend selection, split out for testing. `requested` is the
 // configured backend ('auto' | 'native' | 'flatpak').
-function selectBackend({ requested = 'auto', nativeBinary = null, flatpak = null } = {}) {
+function selectBackend({ requested = 'auto', nativeBinary = null, flatpak = null, platform = process.platform } = {}) {
   const wanted = String(requested || 'auto').toLowerCase();
-  if (IS_WIN) return { kind: 'windows', binary: nativeBinary, protocol: 'cdp', engine: 'webview2' };
+  if (platform === 'win32') return { kind: 'windows', binary: nativeBinary, protocol: 'cdp', engine: 'webview2' };
   if (wanted === 'native') return { kind: 'native', binary: nativeBinary, protocol: 'cdp', engine: 'qtwebengine' };
   if (wanted === 'flatpak') return flatpakBackendDescriptor(flatpak);
   if (nativeBinary) return { kind: 'native', binary: nativeBinary, protocol: 'cdp', engine: 'qtwebengine' };

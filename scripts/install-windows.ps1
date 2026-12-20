@@ -22,8 +22,12 @@ New-Item -ItemType Directory -Force $appDir, $runtimeDir | Out-Null
 if ((Resolve-Path $sourceDir).Path -ne (Resolve-Path $appDir).Path) {
   foreach ($item in @('package.json', 'LICENSE', 'README.md', 'WINDOWS.md', 'src', 'bin', 'public', 'assets', 'scripts')) {
     $from = Join-Path $sourceDir $item
+    $to = Join-Path $appDir $item
     if (Test-Path $from) {
-      Copy-Item $from (Join-Path $appDir $item) -Recurse -Force
+      # Copy-Item nests the source directory inside an existing destination
+      # (e.g. app/src/src), so replace the destination outright.
+      if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+      Copy-Item $from $to -Recurse -Force
     }
   }
 }
