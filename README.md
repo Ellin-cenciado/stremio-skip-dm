@@ -103,8 +103,9 @@ troubleshooting and restoring original shortcuts.
   even XWayland can leave Stremio's embedded WebEngineView opaque white over the
   video (audio keeps playing). The injected userscript works around this on the
   legacy Linux QtWebEngine shell by enabling Stremio's **separate MPV window** and
-  hardware decode: playback appears in a dedicated `Stremio` MPV window with its
-  own controls, while the main window keeps the web UI and download manager. Use
+  hardware decode: playback appears in a dedicated `Stremio` MPV window that is
+  automatically made fullscreen, shows an embedded subtitle track, and covers the
+  main window, while the main window keeps the web UI and download manager. Use
   `--qt-platform wayland` to opt out of XWayland.
 
 ## Linux install
@@ -170,7 +171,10 @@ pill button appears in the bottom-right corner of the embedded player:
 On the Linux QtWebEngine shell the video plays in Stremio's separate MPV window
 (see [Linux requirements](#linux-requirements)); the web overlay is not visible
 there, so those segments are skipped automatically a fraction of a second after
-they start. The same IntroDB/AniSkip cache and debounce rules apply.
+they start. The same IntroDB/AniSkip cache and debounce rules apply. The userscript
+also selects an embedded subtitle track matching Stremio's subtitle language
+(preferring a full-dialogue ASS/SSA track) and sends it to MPV so subtitles render
+in the fullscreen video window instead of on the white main window.
 
 It uses:
 
@@ -292,9 +296,11 @@ Stremio (QtWebEngine / WebKitGTK)
   whenever Stremio calls `initShellComm()` and installs the real Qt WebChannel
   transport (wrapping only the initial no-op send is silently lost). It forces
   Stremio's separate MPV window (`mpvSeparateWindow`) and hardware decoding
-  (`hwDec`) on, rewrites `hwdec=yes` to `hwdec=vaapi`, and auto-skips active
-  IntroDB/AniSkip segments. Windows/WebView2, macOS and the new React/WebKitGTK
-  shell are not affected.
+  (`hwDec`) on, rewrites `hwdec=yes` to `hwdec=vaapi`, selects an embedded
+  subtitle track and sends its ID to MPV as a **string** (the native bridge
+  rejects a numeric track ID), makes the MPV window fullscreen, and auto-skips
+  active IntroDB/AniSkip segments. Windows/WebView2, macOS and the new
+  React/WebKitGTK shell are not affected.
 - The Flatpak build shares the host network namespace (`--share=network` in its
   manifest), so its loopback debug port and its streaming server on
   `127.0.0.1:11470-11490` are reachable from the host-side daemon exactly like
@@ -348,20 +354,28 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   a white rectangle painted by Stremio's transparent `WebEngineView`. Older builds
   needed native Wayland → XWayland set to `xcb`; on newer Mesa/QtWebEngine builds
   the white overlay can persist on both Wayland and XWayland. The current userscript
-  (1.5.0) avoids the overlay by enabling Stremio's separate MPV window on this
-  shell, so the picture appears in a second `Stremio` window with MPV's own OSC
-  controls. If you still see only the white main window, make sure the injector is
-  restarted so the new userscript is loaded (`stremio-dm restart --yes`), and check
+  (1.5.1) avoids the overlay by enabling Stremio's separate MPV window on this
+  shell, so the picture appears in a second `Stremio` window that is automatically
+  made fullscreen with MPV's own OSC controls and embedded subtitles. If you still
+  see only the white main window, make sure the injector is restarted so the new
+  userscript is loaded (`stremio-dm restart --yes`), and check
   `stremio-dm status` / `~/.local/state/stremio-dm/injector.log`. The main window
   remains behind the separate window; resizing or toggling fullscreen on one does
   not affect the other. Use `--qt-platform wayland` only if you want native Wayland
   and do not mind the overlay bug; the setting is persisted as `stremioPlatform` in
   `~/.config/stremio-dm/config.json`.
 - **Video is in a separate `Stremio` window**: that is intentional on the Linux
-  QtWebEngine shell. The separate MPV window avoids the white WebEngine overlay;
-  use its controls (mouse movement shows them) for pause/seek/volume, and use the
-  main Stremio window to pick another episode or stream. Intro/recap/credits are
-  skipped automatically in this mode.
+  QtWebEngine shell. The separate MPV window avoids the white WebEngine overlay and
+  is automatically made fullscreen so it covers the main window. Use its controls
+  (mouse movement shows them) for pause/seek/volume; press `F` to toggle fullscreen
+  and `V` to toggle subtitles. Use the main Stremio window to pick another episode
+  or stream. Intro/recap/credits are skipped automatically in this mode.
+- **Subtitles missing in the separate `Stremio` window**: the workaround enables an
+  embedded subtitle track from the video file matching Stremio's subtitle language
+  (ASS/SSA dialogue is preferred). Streams with no embedded matching subtitle track
+  still rely on Stremio's web subtitle overlay, which is hidden behind the MPV
+  window in this mode; choose a release with embedded subtitles or use the main
+  window's subtitle selection if you need external subtitles.
 - **Stuttering / 10-second playback on low-end Intel laptops (software decoding)**:
   Fedora's free `libva-intel-media-driver` exposes only VP8/VP9/MPEG2 — no H.264 or
   HEVC profiles — so 1080p 10-bit HEVC falls back to software decoding. On a 2-core
@@ -374,7 +388,7 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
      The launcher also sets `LIBVA_DRIVER_NAME=iHD` when the packaged RPM Fusion
      driver is found in `/usr/lib64/dri-nonfree/iHD_drv_video.so` (or another
      standard iHD path).
-  2. The injector (userscript 1.5.0) turns on Stremio's hardware decode and
+  2. The injector (userscript 1.5.1) turns on Stremio's hardware decode and
      separate-window mode on the Linux QtWebEngine shell and rewrites MPV
      `hwdec=yes` to `hwdec=vaapi`. On the 600 MB 1080p HEVC Main 10 episode
      `tt9054364` S1E21, the separate MPV window advanced 6.006 s in 6 s with
@@ -429,6 +443,10 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   overlay is not available. On the Linux QtWebEngine shell the segments are
   auto-skipped in the separate MPV window; timestamps that arrive after a segment
   has already ended cannot be skipped retroactively.
+- In the Linux separate-window mode, subtitles in the video window come from the
+  file's embedded subtitle tracks (matching Stremio's subtitle language). Stremio's
+  external/online subtitles are rendered in the hidden main window and are not
+  mirrored to the MPV window.
 - Some Mesa/QtWebEngine builds paint Stremio's transparent WebEngineView opaque
   white over embedded libmpv, on both Wayland and XWayland. `stremio-dm` uses the
   separate MPV window workaround on the Linux QtWebEngine shell instead of trying

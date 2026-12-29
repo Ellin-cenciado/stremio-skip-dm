@@ -7,7 +7,7 @@
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.5.0') return;
+    if (window.__stremioDm.version === '1.5.1') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -17,7 +17,7 @@
     }
   }
 
-  var VERSION = '1.5.0';
+  var VERSION = '1.5.1';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
@@ -620,6 +620,28 @@
     cache: Object.create(null),
     loading: Object.create(null),
   };
+
+  var mpvCompat = {
+    activeKey: null,
+    keyStartedAt: 0,
+    observedKey: null,
+    appliedKey: null,
+    fullscreenKey: null,
+    fullscreenTimer: null,
+    tracks: null,
+    tracksAt: 0,
+    chosenSid: null,
+  };
+
+  function getIpc() {
+    var injector = getInjector();
+    if (!injector) return null;
+    try {
+      return injector.get('ipc');
+    } catch (error) {
+      return null;
+    }
+  }
 
   function getPlayerScope() {
     var element = document.getElementById('player');
@@ -1265,6 +1287,120 @@
     }
   }
 
+  function chooseSubtitleTrack(tracks, context) {
+    if (!Array.isArray(tracks)) return null;
+    var injector = getInjector();
+    var preferred = 'eng';
+    try {
+      var root = injector && injector.get('$rootScope');
+      if (root && root.subsLang) preferred = String(root.subsLang).toLowerCase();
+    } catch (error) {
+      // keep the default
+    }
+    var pref2 = preferred.slice(0, 2);
+    var matching = tracks.filter(function (track) {
+      if (!track || track.type !== 'sub') return false;
+      var lang = String(track.lang || '').toLowerCase();
+      if (!lang) return false;
+      return lang === preferred || lang.indexOf(pref2) === 0 || preferred.indexOf(lang) === 0;
+    });
+    if (!matching.length) return null;
+    var score = function (track) {
+      var value = 0;
+      var title = String(track.title || '');
+      var codec = String(track.codec || '');
+      if (/dialogue/i.test(title)) value -= 10;
+      if (/signs|songs/i.test(title)) value += 5;
+      if (/^(ass|ssa|subrip|srt|webvtt|text)$/i.test(codec)) value -= 3;
+      if (/pgs|dvd/i.test(codec)) value += 2;
+      if (track.default) value -= 1;
+      return value;
+    };
+    matching.sort(function (a, b) {
+      return score(a) - score(b) || Number(a.id) - Number(b.id);
+    });
+    return matching[0];
+  }
+
+  function resetSeparateWindowCompat() {
+    if (mpvCompat.fullscreenTimer) {
+      clearTimeout(mpvCompat.fullscreenTimer);
+      mpvCompat.fullscreenTimer = null;
+    }
+    mpvCompat.activeKey = null;
+    mpvCompat.keyStartedAt = 0;
+    mpvCompat.observedKey = null;
+    mpvCompat.appliedKey = null;
+    mpvCompat.fullscreenKey = null;
+    mpvCompat.chosenSid = null;
+    // Keep the last observed track-list: it may have arrived just before the
+    // player scope became available for the new playback.
+  }
+
+  // In the separate MPV window, the web UI's HTML subtitles and Skip button
+  // live in the hidden main window. Ask MPV itself to show an embedded subtitle
+  // track in the user's subtitle language, and make the MPV window fullscreen so
+  // it covers the white WebEngine surface. Both are done once per playback.
+  function applySeparateWindowCompat(context) {
+    if (!isSeparateWindowMode() || !context || !context.player) return;
+    var ipc = getIpc();
+    if (!ipc || typeof ipc.send !== 'function') return;
+    var key = context.key;
+    if (mpvCompat.activeKey !== key) {
+      resetSeparateWindowCompat();
+      mpvCompat.activeKey = key;
+      mpvCompat.keyStartedAt = Date.now();
+    }
+    if (!mpvCompat.observedKey) {
+      mpvCompat.observedKey = key;
+      try {
+        ipc.send('mpv-observe-prop', 'track-list');
+      } catch (error) {
+        // transport may still be initialising; retry on the next tick
+        mpvCompat.observedKey = null;
+      }
+    }
+    // A track-list event from the new file normally arrives just after the
+    // player route appears, but allow for one that arrived slightly earlier.
+    var tracksFresh =
+      mpvCompat.tracks &&
+      (mpvCompat.tracksAt >= mpvCompat.keyStartedAt - 1500 ||
+        Date.now() - mpvCompat.keyStartedAt > 2500);
+    if (mpvCompat.appliedKey !== key && tracksFresh) {
+      var track = chooseSubtitleTrack(mpvCompat.tracks, context);
+      if (track && track.id != null) {
+        var sid = String(track.id);
+        mpvCompat.appliedKey = key;
+        if (mpvCompat.chosenSid !== sid) {
+          var previousSid = mpvCompat.chosenSid;
+          mpvCompat.chosenSid = sid;
+          try {
+            // Stremio's native bridge passes this as a string to mpv; a number
+            // is rejected by mpv with MPV_ERROR_PROPERTY_FORMAT.
+            ipc.send('mpv-set-prop', ['sid', sid]);
+          } catch (error) {
+            mpvCompat.appliedKey = null;
+            mpvCompat.chosenSid = previousSid;
+          }
+        }
+      } else {
+        mpvCompat.appliedKey = key;
+      }
+    }
+    if (!mpvCompat.fullscreenKey && Number(context.player.time) > 0) {
+      mpvCompat.fullscreenKey = key;
+      mpvCompat.fullscreenTimer = setTimeout(function () {
+        mpvCompat.fullscreenTimer = null;
+        if (mpvCompat.activeKey !== key || mpvCompat.fullscreenKey !== key) return;
+        try {
+          ipc.send('mpv-set-prop', ['fullscreen', 'yes']);
+        } catch (error) {
+          // ignore a closing player
+        }
+      }, 1200);
+    }
+  }
+
   function pickActiveSegment(segments, timeMs) {
     if (!segments || !segments.length) return null;
     var active = segments.filter(function (segment) {
@@ -1300,6 +1436,18 @@
       return false;
     }
     if (!ipc || typeof ipc.send !== 'function') return false;
+    if (!ipc.__sdmMpvTracksListener && typeof ipc.on === 'function') {
+      ipc.on('mpv-prop-change', function (event) {
+        if (event && event.name === 'track-list') {
+          mpvCompat.tracks = Array.isArray(event.data) ? event.data : null;
+          mpvCompat.tracksAt = Date.now();
+          // A new file (or a track selection change) updates track-list; let
+          // the next tick re-check it. chosenSid prevents redundant sid writes.
+          if (mpvCompat.activeKey) mpvCompat.appliedKey = null;
+        }
+      });
+      ipc.__sdmMpvTracksListener = true;
+    }
     try {
       var root = injector.get('$rootScope');
       if (root) {
@@ -1337,6 +1485,18 @@
       ) {
         args = ['hwdec', 'vaapi'];
         ipc.__sdmVaapiRewrites = (ipc.__sdmVaapiRewrites || 0) + 1;
+      } else if (
+        channel === 'mpv-set-prop' &&
+        args &&
+        args[0] === 'sid' &&
+        (args[1] === 'no' || args[1] === false) &&
+        mpvCompat.chosenSid
+      ) {
+        // Stremio's web player resets mpv's sid to "no" while it prepares its
+        // HTML subtitle overlay. In the separate MPV window that overlay is
+        // hidden, so keep the embedded subtitle track we selected.
+        args = ['sid', mpvCompat.chosenSid];
+        ipc.__sdmSidRewrites = (ipc.__sdmSidRewrites || 0) + 1;
       }
       return original.apply(this, [channel, args].concat(rest));
     };
@@ -1348,14 +1508,17 @@
 
   function updateSkipIntro() {
     installHwdecFix();
-    if (skipState.suppressUntil > Date.now()) {
-      hideSkipButton();
-      return;
-    }
     var context = getSkipContext();
     if (!context) {
+      resetSeparateWindowCompat();
       hideSkipButton();
       skipState.currentKey = null;
+      if (skipState.suppressUntil > Date.now()) return;
+      return;
+    }
+    applySeparateWindowCompat(context);
+    if (skipState.suppressUntil > Date.now()) {
+      hideSkipButton();
       return;
     }
     if (skipState.currentKey !== context.key) {
@@ -1470,6 +1633,10 @@
       parseMagnetInfoHash: parseMagnetInfoHash,
       isSeparateWindowMode: isSeparateWindowMode,
       autoSkipSegment: autoSkipSegment,
+      chooseSubtitleTrack: chooseSubtitleTrack,
+      applySeparateWindowCompat: applySeparateWindowCompat,
+      resetSeparateWindowCompat: resetSeparateWindowCompat,
+      mpvCompat: mpvCompat,
     },
   };
 
