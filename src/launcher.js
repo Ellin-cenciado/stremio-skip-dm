@@ -35,6 +35,86 @@ const STREMIO_PROCESS_NAMES = ['stremio-shell-ng.exe', 'stremio.exe'];
 const DEBUG_PORT_RANGE = { start: 9222, end: 9299 };
 const FLATPAK_APP_ID = 'com.stremio.Stremio';
 
+// Native Linux helpers loaded with LD_PRELOAD. They are built on demand from
+// native/linux/ so the user does not need to ship architecture-specific
+// binaries in the repository.
+const LINUX_QT_FIX_DIR = path.join(paths.dataHome, 'stremio-dm', 'native');
+const LINUX_QT_FIX_SPECS = [
+  {
+    out: 'libsdm-qtfix-qml.so',
+    source: 'qtfix-qml.cpp',
+    map: 'qtfix-qml.map',
+    packages: ['Qt5Qml', 'Qt5Core'],
+    libs: ['-ldl'],
+  },
+  {
+    out: 'libsdm-qtfix-mpv.so',
+    source: 'qtfix-mpv.cpp',
+    map: null,
+    packages: ['mpv', 'x11'],
+    libs: ['-ldl'],
+  },
+];
+
+function ensureLinuxQtFix(logger) {
+  const sourceDir = path.join(paths.root, 'native', 'linux');
+  const built = [];
+  try {
+    fs.mkdirSync(LINUX_QT_FIX_DIR, { recursive: true });
+  } catch (error) {
+    if (logger) logger.warn(`Could not create ${LINUX_QT_FIX_DIR}: ${error.message}`);
+    return built;
+  }
+  for (const spec of LINUX_QT_FIX_SPECS) {
+    const source = path.join(sourceDir, spec.source);
+    const map = spec.map ? path.join(sourceDir, spec.map) : null;
+    const out = path.join(LINUX_QT_FIX_DIR, spec.out);
+    const tmp = `${out}.${process.pid}.tmp`;
+    try {
+      if (!fs.existsSync(source)) throw new Error(`missing ${source}`);
+      const inputs = map ? [source, map] : [source];
+      let needsBuild = !fs.existsSync(out);
+      if (!needsBuild) {
+        const builtAt = fs.statSync(out).mtimeMs;
+        needsBuild = inputs.some((input) => fs.statSync(input).mtimeMs > builtAt);
+      }
+      if (needsBuild) {
+        const cflags = execFileSync('pkg-config', ['--cflags', ...spec.packages], { encoding: 'utf8' })
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+        const libs = execFileSync('pkg-config', ['--libs', ...spec.packages], { encoding: 'utf8' })
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+        const args = ['-shared', '-fPIC', '-O2', '-o', tmp, source, ...cflags, ...libs, ...spec.libs];
+        if (map) args.push(`-Wl,--version-script=${map}`);
+        execFileSync('g++', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        fs.renameSync(tmp, out);
+        if (logger) logger.info(`Built Linux QtWebEngine helper ${spec.out}`);
+      }
+      built.push(out);
+    } catch (error) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // nothing to clean up
+      }
+      let detail = error && error.message ? error.message : String(error);
+      if (error && error.stderr) {
+        const lines = String(error.stderr).trim().split('\n').filter(Boolean);
+        if (lines.length) detail = lines[lines.length - 1];
+      }
+      if (logger) {
+        logger.warn(
+          `Could not build ${spec.out}: ${detail}. Install g++, pkg-config, Qt5 QML, mpv and X11 development headers to enable the embedded video fix.`,
+        );
+      }
+    }
+  }
+  return built;
+}
+
 // The Flatpak build changed engines across releases: 4.x is the old
 // QtWebEngine (Chromium) shell, 1.x+ is the GTK4/WebKitGTK shell. Only the
 // version is needed to pick the debug-bridge variables; unknown versions
@@ -659,6 +739,23 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
       if (platform) env.QT_QPA_PLATFORM = platform;
       else delete env.QT_QPA_PLATFORM;
 
+      // QtWebEngine's transparent web view and libmpv's VA-API dmabuf interop
+      // need an EGL OpenGL context. xcb_egl keeps the X11/XWayland window while
+      // using Mesa EGL (native Wayland already uses EGL).
+      if (platform !== 'wayland') {
+        env.QT_XCB_GL_INTEGRATION = env.QT_XCB_GL_INTEGRATION || 'xcb_egl';
+      }
+
+      // Two Stremio-shell limits are fixed by small LD_PRELOAD helpers built
+      // from native/linux/: the transparent WebEngineView re-applies its alpha
+      // background instead of painting opaque white over the embedded player,
+      // and libmpv's render context receives the X11 display so VA-API
+      // zero-copy can initialize.
+      const qtFixLibs = ensureLinuxQtFix(logger);
+      if (qtFixLibs.length) {
+        env.LD_PRELOAD = [...qtFixLibs, env.LD_PRELOAD].filter(Boolean).join(' ');
+      }
+
       // Fedora's free libva-intel-media-driver omits H.264/HEVC. If a full iHD
       // driver was installed for this user (e.g. extracted from RPM Fusion's
       // intel-media-driver), prefer it so Stremio/libmpv can hardware-decode.
@@ -767,6 +864,7 @@ module.exports = {
   scanDebugPorts,
   chooseDebugPort,
   resolveStremioPlatform,
+  ensureLinuxQtFix,
   findExistingDebug,
   flatpakEngineForVersion,
   parseFlatpakList,

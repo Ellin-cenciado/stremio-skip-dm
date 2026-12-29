@@ -113,7 +113,7 @@ test('web skip context strips ?position= from the player route and uses the WebV
   const dm = harness.sandbox.__stremioDm;
 
   assert.ok(dm && dm.installed);
-  assert.equal(dm.version, '1.5.1');
+  assert.equal(dm.version, '1.6.0');
 
   // No React shell transport is available, so the WebView2 channel is used.
   assert.equal(dm.skip.getContext(), null);
@@ -161,17 +161,12 @@ test('web skip context strips ?position= from the player route and uses the WebV
 
 function createAngularHarness(options = {}) {
   const calls = [];
-  const listeners = new Map();
   const ipc = {
     send(...args) {
       calls.push(args);
     },
-    on(event, listener) {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event).push(listener);
-    },
   };
-  const rootScope = { mpvSeparateWindow: false, hwDec: false };
+  const rootScope = { mpvSeparateWindow: true, hwDec: false };
   const injector = {
     get(name) {
       if (name === 'ipc') return ipc;
@@ -192,7 +187,7 @@ function createAngularHarness(options = {}) {
       };
     },
   };
-  const storage = {};
+  const storage = { mpvSeparateWindow: 'true' };
   const localStorage = {
     getItem(key) {
       return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null;
@@ -207,21 +202,19 @@ function createAngularHarness(options = {}) {
     localStorage,
     ...options,
   });
-  const emit = (event, payload) => {
-    for (const listener of listeners.get(event) || []) listener(payload);
-  };
-  return { ...harness, calls, ipc, rootScope, storage, emit };
+  return { ...harness, calls, ipc, rootScope, storage };
 }
 
-test('Linux legacy shell forces the separate MPV window and rewraps hwdec after initShellComm', () => {
+test('Linux legacy shell keeps the embedded player, forces hardware decode, and rewraps hwdec after initShellComm', () => {
   const harness = createAngularHarness();
   const dm = harness.sandbox.__stremioDm;
 
-  assert.equal(harness.rootScope.mpvSeparateWindow, true);
+  // Previous workarounds left mpvSeparateWindow=true; the embedded player is
+  // now fixed at the QtWebEngine/QML level, so clear it.
+  assert.equal(harness.rootScope.mpvSeparateWindow, false);
   assert.equal(harness.rootScope.hwDec, true);
-  assert.equal(harness.storage.mpvSeparateWindow, 'true');
+  assert.equal(harness.storage.mpvSeparateWindow, 'false');
   assert.equal(harness.storage.hwDec, 'true');
-  assert.equal(dm.__test.isSeparateWindowMode(), true);
   assert.equal(harness.ipc.__sdmVaapiFix, true);
 
   const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -250,110 +243,4 @@ test('Linux legacy shell forces the separate MPV window and rewraps hwdec after 
 
   harness.ipc.send('mpv-set-prop', ['volume', 90]);
   assert.deepEqual(plain(harness.calls.at(-1)), ['mpv-set-prop', ['volume', 90]]);
-});
-
-test('separate-window auto-skip seeks to segment end, clamps credits, and debounces repeats', () => {
-  const harness = createAngularHarness();
-  const dm = harness.sandbox.__stremioDm;
-  let time = 82000;
-  let seekedTo = null;
-  const context = {
-    key: 'tt9054364|1|21|series||',
-    player: {
-      length: 1422088,
-      get time() {
-        return time;
-      },
-      set time(value) {
-        time = value;
-        seekedTo = value;
-      },
-    },
-  };
-
-  const intro = { type: 'intro', startMs: 80000, endMs: 110000 };
-  assert.equal(dm.__test.autoSkipSegment(intro, context), true);
-  assert.equal(time, 110250);
-  assert.equal(seekedTo, 110250);
-  assert.ok(dm.skip.state.suppressUntil > Date.now());
-
-  // A tick before playback settles must not seek repeatedly.
-  time = 82000;
-  seekedTo = null;
-  assert.equal(dm.__test.autoSkipSegment(intro, context), false);
-  assert.equal(time, 82000);
-  assert.equal(seekedTo, null);
-
-  time = 1395000;
-  const outro = { type: 'outro', startMs: 1380000, endMs: 1450000 };
-  assert.equal(dm.__test.autoSkipSegment(outro, context), true);
-  assert.equal(time, 1422088 - 500);
-});
-
-
-const SAMPLE_SUBTITLE_TRACKS = [
-  { type: 'audio', id: 1, codec: 'ac3', lang: 'en' },
-  { type: 'sub', id: 1, codec: 'hdmv_pgs_subtitle', lang: 'en', title: 'Signs & Songs@USBD' },
-  { type: 'sub', id: 2, codec: 'hdmv_pgs_subtitle', lang: 'en', title: 'Dialogue@USBD' },
-  { type: 'sub', id: 3, codec: 'ass', lang: 'en', title: 'Signs & Songs@EMBER', default: true },
-  { type: 'sub', id: 4, codec: 'ass', lang: 'en', title: 'Dialogue@Asakura' },
-];
-
-test('separate-window subtitle selection prefers full dialogue ASS tracks in the preferred language', () => {
-  const harness = createAngularHarness();
-  const dm = harness.sandbox.__stremioDm;
-  harness.rootScope.subsLang = 'eng';
-  const chosen = dm.__test.chooseSubtitleTrack(SAMPLE_SUBTITLE_TRACKS, {});
-  assert.equal(chosen.id, 4);
-  assert.equal(chosen.codec, 'ass');
-  harness.rootScope.subsLang = 'jpn';
-  assert.equal(dm.__test.chooseSubtitleTrack(SAMPLE_SUBTITLE_TRACKS, {}), null);
-  assert.equal(dm.__test.chooseSubtitleTrack(null, {}), null);
-});
-
-test('separate-window compatibility enables MPV subtitles as string ids and schedules fullscreen once', () => {
-  const harness = createAngularHarness();
-  const dm = harness.sandbox.__stremioDm;
-  harness.rootScope.subsLang = 'eng';
-  harness.calls.length = 0;
-  let scheduled = null;
-  harness.sandbox.setTimeout = (fn) => {
-    scheduled = fn;
-    return 1;
-  };
-  const context = {
-    key: 'tt9054364|1|21|series||',
-    player: { time: 5000, length: 1422088 },
-  };
-
-  dm.__test.applySeparateWindowCompat(context);
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(harness.calls)),
-    [['mpv-observe-prop', 'track-list']],
-  );
-  assert.equal(typeof scheduled, 'function');
-
-  harness.emit('mpv-prop-change', { name: 'track-list', data: SAMPLE_SUBTITLE_TRACKS });
-  dm.__test.applySeparateWindowCompat(context);
-  let sent = JSON.parse(JSON.stringify(harness.calls));
-  assert.deepEqual(sent, [
-    ['mpv-observe-prop', 'track-list'],
-    ['mpv-set-prop', ['sid', '4']],
-  ]);
-
-  dm.__test.applySeparateWindowCompat(context);
-  sent = JSON.parse(JSON.stringify(harness.calls));
-  const sidCalls = sent.filter((call) => call[0] === 'mpv-set-prop' && call[1][0] === 'sid');
-  assert.equal(sidCalls.length, 1);
-  assert.equal(sidCalls[0][1][1], '4');
-
-  // Stremio's web UI resets sid=no while preparing its hidden HTML overlay.
-  // Keep MPV's embedded subtitle track selected in the separate window.
-  harness.ipc.send('mpv-set-prop', ['sid', 'no']);
-  sent = JSON.parse(JSON.stringify(harness.calls));
-  assert.deepEqual(sent.at(-1), ['mpv-set-prop', ['sid', '4']]);
-
-  scheduled();
-  sent = JSON.parse(JSON.stringify(harness.calls));
-  assert.ok(sent.some((call) => call[0] === 'mpv-set-prop' && call[1][0] === 'fullscreen' && call[1][1] === 'yes'));
 });
