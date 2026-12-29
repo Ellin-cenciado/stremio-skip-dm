@@ -7,7 +7,7 @@
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.4.2') return;
+    if (window.__stremioDm.version === '1.4.3') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -17,7 +17,7 @@
     }
   }
 
-  var VERSION = '1.4.2';
+  var VERSION = '1.4.3';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
@@ -1246,7 +1246,41 @@
     return active[0];
   }
 
+  // Stremio's legacy QtWebEngine shell sends mpv hwdec=yes, which makes mpv try
+  // Vulkan first and can leave the embedded renderer in software decoding.
+  // On Linux, VA-API works on Intel GeminiLake with the full iHD driver, so
+  // rewrite the prop to vaapi. Do not touch Windows/macOS hwdec values.
+  function installHwdecFix() {
+    if (/Win|Mac/i.test(navigator.platform || '')) return true;
+    var injector = getInjector();
+    if (!injector) return false;
+    var ipc;
+    try {
+      ipc = injector.get('ipc');
+    } catch (error) {
+      return false;
+    }
+    if (!ipc || typeof ipc.send !== 'function' || ipc.__sdmVaapiFix) return true;
+    var original = ipc.send;
+    ipc.send = function (channel, args) {
+      var rest = Array.prototype.slice.call(arguments, 2);
+      if (
+        channel === 'mpv-set-prop' &&
+        args &&
+        args[0] === 'hwdec' &&
+        (args[1] === 'yes' || args[1] === true)
+      ) {
+        args = ['hwdec', 'vaapi'];
+        ipc.__sdmVaapiRewrites = (ipc.__sdmVaapiRewrites || 0) + 1;
+      }
+      return original.apply(this, [channel, args].concat(rest));
+    };
+    ipc.__sdmVaapiFix = true;
+    return true;
+  }
+
   function updateSkipIntro() {
+    installHwdecFix();
     if (skipState.suppressUntil > Date.now()) {
       hideSkipButton();
       return;
@@ -1290,6 +1324,7 @@
   function installSkipIntro() {
     if (skipState.timer) return;
     injectStyle();
+    installHwdecFix();
     skipState.timer = setInterval(updateSkipIntro, 300);
     setTimeout(updateSkipIntro, 500);
   }
@@ -1345,6 +1380,7 @@
     requestDownload: requestDownload,
     openManager: openManager,
     showToast: showToast,
+    hwdecFix: installHwdecFix,
     skip: {
       getContext: getSkipContext,
       update: updateSkipIntro,

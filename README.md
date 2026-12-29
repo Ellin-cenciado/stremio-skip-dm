@@ -335,6 +335,20 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   surface repainting over the native MPV video during the resize. The steady state
   is the video; switching fullscreen again or resizing the window clears it. Under
   XWayland both windowed and fullscreen render correctly.
+- **Stuttering / 10-second playback on low-end Intel laptops (software decoding)**:
+  Fedora's free `libva-intel-media-driver` exposes only VP8/VP9/MPEG2 — no H.264 or
+  HEVC profiles — so 1080p 10-bit HEVC falls back to software decoding. On a 2-core
+  Celeron N4020 that drops to a few fps after the buffer drains.
+  1. Install the full RPM Fusion nonfree driver:
+     `sudo dnf swap libva-intel-media-driver intel-media-driver`
+     For a rootless setup, extract its `iHD_drv_video.so` to
+     `~/.local/lib/vaapi/`; `stremio-dm launch` sets `LIBVA_DRIVERS_PATH` and
+     `LIBVA_DRIVER_NAME=iHD` automatically when that file exists.
+  2. Stremio sends MPV `hwdec=yes`, which makes MPV try Vulkan first; the injector
+     (userscript 1.1.3) rewrites it to `hwdec=vaapi` for the embedded player.
+  3. Keep XWayland enabled (default) to avoid the white video surface.
+  Check with `vainfo` that `VAProfileHEVCMain10` appears. The UHD 600 has **no AV1
+  hardware decode**; choose H.264/HEVC streams if a video still stutters.
 - **No Skip Intro button**: check `stremio-dm status` (injector running), seek into
   the intro, and confirm `stremio-dm doctor` is green. The title or episode may not
   have timestamps in IntroDB/AniSkip yet. After updating the files, reload the

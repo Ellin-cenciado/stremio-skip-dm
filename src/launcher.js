@@ -657,6 +657,15 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
       const platform = resolveStremioPlatform(config);
       if (platform) env.QT_QPA_PLATFORM = platform;
       else delete env.QT_QPA_PLATFORM;
+
+      // Fedora's free libva-intel-media-driver omits H.264/HEVC. If a full iHD
+      // driver was installed for this user (e.g. extracted from RPM Fusion's
+      // intel-media-driver), prefer it so Stremio/libmpv can hardware-decode.
+      const userVaapiDir = path.join(os.homedir(), '.local', 'lib', 'vaapi');
+      if (fs.existsSync(path.join(userVaapiDir, 'iHD_drv_video.so'))) {
+        env.LIBVA_DRIVERS_PATH = userVaapiDir;
+        env.LIBVA_DRIVER_NAME = 'iHD';
+      }
     }
     delete env.WEBKIT_INSPECTOR_HTTP_SERVER;
     delete env.WEBKIT_INSPECTOR_SERVER;
