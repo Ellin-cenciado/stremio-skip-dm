@@ -111,7 +111,7 @@ test('web skip context strips ?position= from the player route and uses the WebV
   const dm = harness.sandbox.__stremioDm;
 
   assert.ok(dm && dm.installed);
-  assert.equal(dm.version, '1.4.2');
+  assert.equal(dm.version, '1.4.3');
 
   // No React shell transport is available, so the WebView2 channel is used.
   assert.equal(dm.skip.getContext(), null);
