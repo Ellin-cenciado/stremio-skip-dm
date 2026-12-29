@@ -7,7 +7,7 @@
   'use strict';
 
   if (window.__stremioDm && window.__stremioDm.installed) {
-    if (window.__stremioDm.version === '1.4.3') return;
+    if (window.__stremioDm.version === '1.5.0') return;
     if (typeof window.__stremioDm._cleanup === 'function') {
       try {
         window.__stremioDm._cleanup();
@@ -17,7 +17,7 @@
     }
   }
 
-  var VERSION = '1.4.3';
+  var VERSION = '1.5.0';
   var BINDING = '__stremioDmBridge';
   var DAEMON = 'http://127.0.0.1:8790';
   var pending = Object.create(null);
@@ -615,6 +615,8 @@
     segments: [],
     active: null,
     suppressUntil: 0,
+    lastAutoSkipKey: null,
+    lastAutoSkipAt: 0,
     cache: Object.create(null),
     loading: Object.create(null),
   };
@@ -1213,22 +1215,54 @@
     skipState.active = { segment: segment, context: context };
   }
 
-  function skipActiveSegment() {
-    var active = skipState.active;
-    if (!active || !active.segment || !active.context || !active.context.player) return;
-    var segment = active.segment;
-    var player = active.context.player;
-    var length = Number(player.length) || 0;
+  function skipTargetMs(segment, context) {
+    var player = context && context.player;
+    var length = Number(player && player.length) || 0;
     var target = segment.endMs;
     if (segment.type === 'outro' || segment.type === 'post-credits') {
       target = length > 500 ? Math.min(segment.endMs, length - 500) : segment.endMs;
     } else {
       target = Math.min(segment.endMs + 250, length > 500 ? length - 500 : segment.endMs + 250);
     }
-    player.time = target;
+    return target;
+  }
+
+  function applySkip(segment, context) {
+    if (!segment || !context || !context.player) return false;
+    context.player.time = skipTargetMs(segment, context);
     skipState.suppressUntil = Date.now() + 3500;
     hideSkipButton();
-    showToast(skipLabel(segment.type).replace('Skip ', 'Skipped '), { kind: 'ok', timeout: 1800 });
+    return true;
+  }
+
+  function skipActiveSegment() {
+    var active = skipState.active;
+    if (!active || !active.segment || !active.context || !active.context.player) return;
+    if (!applySkip(active.segment, active.context)) return;
+    showToast(skipLabel(active.segment.type).replace('Skip ', 'Skipped '), { kind: 'ok', timeout: 1800 });
+  }
+
+  // In Stremio's separate MPV window the web player overlay (and its buttons)
+  // sits behind the video window, so skip the segment directly instead.
+  function autoSkipSegment(segment, context) {
+    if (!segment || !context || !context.player) return false;
+    var key = [context.key || '', segment.type || '', segment.startMs, segment.endMs].join('|');
+    var now = Date.now();
+    if (skipState.lastAutoSkipKey === key && now - skipState.lastAutoSkipAt < 15000) return false;
+    skipState.lastAutoSkipKey = key;
+    skipState.lastAutoSkipAt = now;
+    return applySkip(segment, context);
+  }
+
+  function isSeparateWindowMode() {
+    var injector = getInjector();
+    if (!injector) return false;
+    try {
+      var root = injector.get('$rootScope');
+      return !!(root && root.mpvSeparateWindow);
+    } catch (error) {
+      return false;
+    }
   }
 
   function pickActiveSegment(segments, timeMs) {
@@ -1250,6 +1284,11 @@
   // Vulkan first and can leave the embedded renderer in software decoding.
   // On Linux, VA-API works on Intel GeminiLake with the full iHD driver, so
   // rewrite the prop to vaapi. Do not touch Windows/macOS hwdec values.
+  //
+  // On newer Mesa/QtWebEngine builds the transparent WebEngineView can paint
+  // opaque white over the embedded libmpv surface. Forcing Stremio's separate
+  // MPV window (vo=opengl) avoids that overlay while keeping the web UI behind
+  // it; hwDec must be on for the separate window to hardware-decode.
   function installHwdecFix() {
     if (/Win|Mac/i.test(navigator.platform || '')) return true;
     var injector = getInjector();
@@ -1260,9 +1299,35 @@
     } catch (error) {
       return false;
     }
-    if (!ipc || typeof ipc.send !== 'function' || ipc.__sdmVaapiFix) return true;
+    if (!ipc || typeof ipc.send !== 'function') return false;
+    try {
+      var root = injector.get('$rootScope');
+      if (root) {
+        if (root.mpvSeparateWindow !== true) {
+          root.mpvSeparateWindow = true;
+          try {
+            window.localStorage.setItem('mpvSeparateWindow', 'true');
+          } catch (error) {
+            // storage may be unavailable
+          }
+        }
+        if (root.hwDec !== true) {
+          root.hwDec = true;
+          try {
+            window.localStorage.setItem('hwDec', 'true');
+          } catch (error) {
+            // storage may be unavailable
+          }
+        }
+      }
+    } catch (error) {
+      // settings are optional; playback still works with defaults
+    }
+    // initShellComm() replaces ipc.send after page load. Keep wrapping the
+    // current transport instead of trusting a one-time wrapper on the no-op.
+    if (ipc.__sdmVaapiFix && ipc.send === ipc.__sdmVaapiWrapper) return true;
     var original = ipc.send;
-    ipc.send = function (channel, args) {
+    var wrapper = function (channel, args) {
       var rest = Array.prototype.slice.call(arguments, 2);
       if (
         channel === 'mpv-set-prop' &&
@@ -1275,6 +1340,8 @@
       }
       return original.apply(this, [channel, args].concat(rest));
     };
+    ipc.__sdmVaapiWrapper = wrapper;
+    ipc.send = wrapper;
     ipc.__sdmVaapiFix = true;
     return true;
   }
@@ -1316,6 +1383,11 @@
     var segment = pickActiveSegment(skipState.segments, timeMs);
     if (!segment) {
       hideSkipButton();
+      return;
+    }
+    if (isSeparateWindowMode()) {
+      hideSkipButton();
+      autoSkipSegment(segment, context);
       return;
     }
     showSkipButton(segment, context);
@@ -1396,6 +1468,8 @@
       findStreamItem: findStreamItem,
       parseLocalStreamUrl: parseLocalStreamUrl,
       parseMagnetInfoHash: parseMagnetInfoHash,
+      isSeparateWindowMode: isSeparateWindowMode,
+      autoSkipSegment: autoSkipSegment,
     },
   };
 

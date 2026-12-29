@@ -3,8 +3,9 @@
 A small, self-contained companion for the Stremio desktop app on Linux and
 Windows. It adds a **Download** item to the right-click menu of every stream row,
 downloads the selected stream in the background with progress, pause/resume and a
-local dashboard, and adds **Skip Intro / Recap / Credits** buttons driven by
-community timestamp databases.
+local dashboard, and adds **Skip Intro / Recap / Credits** driven by community
+timestamp databases (buttons in the embedded player; auto-skip in the Linux
+separate-window workaround described below).
 
 The menu item is rendered with Stremio's own context-menu component on Linux, so
 it matches the rest of the UI; on Windows it uses a matching local menu.
@@ -75,9 +76,12 @@ troubleshooting and restoring original shortcuts.
 - A local dashboard shows progress, speed, ETA, peers, pause/resume/cancel/retry,
   open-folder and delete-file actions.
 - A CLI covers the same operations, plus magnet / `.torrent` / direct URL adding.
-- **Skip Intro**, **Skip Recap** and **Skip Credits** buttons appear in the player
-  when the current episode/movie has timestamps in [IntroDB](https://introdb.app),
-  with an [AniSkip](https://aniskip.com) fallback for anime.
+- **Skip Intro**, **Skip Recap** and **Skip Credits** buttons appear in the embedded
+  player when the current episode/movie has timestamps in
+  [IntroDB](https://introdb.app), with an [AniSkip](https://aniskip.com) fallback
+  for anime. On the Linux QtWebEngine shell, the separate MPV window workaround
+  auto-skips the same segments instead (the main window's overlay is behind the
+  video window).
 - An **Android TV** build workflow and a side-by-side **Android phone** build of a
   patched Stremio APK with a real Skip Intro button; see
   [android-tv/README.md](android-tv/README.md).
@@ -95,9 +99,13 @@ troubleshooting and restoring original shortcuts.
   launcher runs `flatpak run` with WebKit's HTTP inspector server enabled
   (`WEBKIT_INSPECTOR_HTTP_SERVER`) instead of the QtWebEngine variable.
 - On Wayland, XWayland must be available. `stremio-dm` launches Stremio through
-  XWayland by default because Stremio's embedded libmpv can render a **white video
-  surface** under a native Qt Wayland context (audio keeps playing, and the picture
-  may flash briefly during a window resize). Use `--qt-platform wayland` to opt out.
+  XWayland by default (`stremioPlatform: "xcb"`). On newer Mesa/QtWebEngine builds
+  even XWayland can leave Stremio's embedded WebEngineView opaque white over the
+  video (audio keeps playing). The injected userscript works around this on the
+  legacy Linux QtWebEngine shell by enabling Stremio's **separate MPV window** and
+  hardware decode: playback appears in a dedicated `Stremio` MPV window with its
+  own controls, while the main window keeps the web UI and download manager. Use
+  `--qt-platform wayland` to opt out of XWayland.
 
 ## Linux install
 
@@ -153,11 +161,16 @@ The menu also has **Open Downloads** and, for torrent streams, **Copy magnet lin
 ### Skip Intro
 
 Open the player as usual. When the current title/episode has known timestamps, a
-pill button appears in the bottom-right corner:
+pill button appears in the bottom-right corner of the embedded player:
 
 - **Skip Intro** — seeks to the end of the opening
 - **Skip Recap** — seeks past a “previously on” segment
 - **Skip Credits** — seeks to the end of the credits
+
+On the Linux QtWebEngine shell the video plays in Stremio's separate MPV window
+(see [Linux requirements](#linux-requirements)); the web overlay is not visible
+there, so those segments are skipped automatically a fraction of a second after
+they start. The same IntroDB/AniSkip cache and debounce rules apply.
 
 It uses:
 
@@ -168,9 +181,10 @@ It uses:
 
 Lookups go through the local injector (IntroDB does not allow
 `app.strem.io` as a browser origin) and are cached for six hours. Nothing is sent
-except the title's IMDb/MAL/Kitsu id, season and episode. Buttons only appear while
-the player is open and the playback position is inside a segment. If a title has no
-timestamps in either database, no button appears.
+except the title's IMDb/MAL/Kitsu id, season and episode. Buttons only appear in
+the embedded player while it is open and the playback position is inside a segment;
+in the Linux separate-window mode the segment is skipped automatically instead. If a
+title has no timestamps in either database, nothing is skipped or shown.
 
 The current show is a verified example: IntroDB returns
 `intro 01:25.980–02:55.570` and `outro 31:59.440–33:30.432` for
@@ -274,6 +288,13 @@ Stremio (QtWebEngine / WebKitGTK)
   so script injection uses `Page.setBootstrapScript` and page→injector messages
   are drained by polling a userscript outbox with `Runtime.evaluate`. Replies
   still travel over the injector, so the page never gets daemon access.
+- On the legacy Linux QtWebEngine shell the userscript re-wraps `ipc.send`
+  whenever Stremio calls `initShellComm()` and installs the real Qt WebChannel
+  transport (wrapping only the initial no-op send is silently lost). It forces
+  Stremio's separate MPV window (`mpvSeparateWindow`) and hardware decoding
+  (`hwDec`) on, rewrites `hwdec=yes` to `hwdec=vaapi`, and auto-skips active
+  IntroDB/AniSkip segments. Windows/WebView2, macOS and the new React/WebKitGTK
+  shell are not affected.
 - The Flatpak build shares the host network namespace (`--share=network` in its
   manifest), so its loopback debug port and its streaming server on
   `127.0.0.1:11470-11490` are reachable from the host-side daemon exactly like
@@ -323,18 +344,24 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   `127.0.0.1:11470-11490`. Pin a server with `--server http://127.0.0.1:11472`.
 - **Torrent metadata timeout**: the torrent may have no peers. Try another stream
   or a debrid/direct row.
-- **White video / audio only on Wayland**: Stremio's embedded libmpv render context
-  can produce a white surface while the audio continues; the video is underneath and
-  may appear for a fraction of a second during a resize. Start Stremio through
-  `stremio-dm launch` (which uses XWayland by default), or run
-  `stremio-dm restart --yes --qt-platform xcb` and verify
-  `stremio-dm status` shows `QT_QPA_PLATFORM=xcb`.
-  To use native Wayland deliberately, pass `--qt-platform wayland`; the setting is
-  persisted as `stremioPlatform` in `~/.config/stremio-dm/config.json`.
-- **Brief white flash while toggling fullscreen**: this is Stremio's WebEngine/splash
-  surface repainting over the native MPV video during the resize. The steady state
-  is the video; switching fullscreen again or resizing the window clears it. Under
-  XWayland both windowed and fullscreen render correctly.
+- **White video / audio only (Linux QtWebEngine)**: the video is playing underneath
+  a white rectangle painted by Stremio's transparent `WebEngineView`. Older builds
+  needed native Wayland → XWayland set to `xcb`; on newer Mesa/QtWebEngine builds
+  the white overlay can persist on both Wayland and XWayland. The current userscript
+  (1.5.0) avoids the overlay by enabling Stremio's separate MPV window on this
+  shell, so the picture appears in a second `Stremio` window with MPV's own OSC
+  controls. If you still see only the white main window, make sure the injector is
+  restarted so the new userscript is loaded (`stremio-dm restart --yes`), and check
+  `stremio-dm status` / `~/.local/state/stremio-dm/injector.log`. The main window
+  remains behind the separate window; resizing or toggling fullscreen on one does
+  not affect the other. Use `--qt-platform wayland` only if you want native Wayland
+  and do not mind the overlay bug; the setting is persisted as `stremioPlatform` in
+  `~/.config/stremio-dm/config.json`.
+- **Video is in a separate `Stremio` window**: that is intentional on the Linux
+  QtWebEngine shell. The separate MPV window avoids the white WebEngine overlay;
+  use its controls (mouse movement shows them) for pause/seek/volume, and use the
+  main Stremio window to pick another episode or stream. Intro/recap/credits are
+  skipped automatically in this mode.
 - **Stuttering / 10-second playback on low-end Intel laptops (software decoding)**:
   Fedora's free `libva-intel-media-driver` exposes only VP8/VP9/MPEG2 — no H.264 or
   HEVC profiles — so 1080p 10-bit HEVC falls back to software decoding. On a 2-core
@@ -344,15 +371,25 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
      For a rootless setup, extract its `iHD_drv_video.so` to
      `~/.local/lib/vaapi/`; `stremio-dm launch` sets `LIBVA_DRIVERS_PATH` and
      `LIBVA_DRIVER_NAME=iHD` automatically when that file exists.
-  2. Stremio sends MPV `hwdec=yes`, which makes MPV try Vulkan first; the injector
-     (userscript 1.1.3) rewrites it to `hwdec=vaapi` for the embedded player.
-  3. Keep XWayland enabled (default) to avoid the white video surface.
+     The launcher also sets `LIBVA_DRIVER_NAME=iHD` when the packaged RPM Fusion
+     driver is found in `/usr/lib64/dri-nonfree/iHD_drv_video.so` (or another
+     standard iHD path).
+  2. The injector (userscript 1.5.0) turns on Stremio's hardware decode and
+     separate-window mode on the Linux QtWebEngine shell and rewrites MPV
+     `hwdec=yes` to `hwdec=vaapi`. On the 600 MB 1080p HEVC Main 10 episode
+     `tt9054364` S1E21, the separate MPV window advanced 6.006 s in 6 s with
+     `hwdec-current=vaapi`, zero dropped frames and about 15% CPU on the Celeron
+     N4020.
+  3. Keep XWayland enabled (default); the separate MPV window renders correctly
+     even when the embedded WebEngine overlay is white.
   Check with `vainfo` that `VAProfileHEVCMain10` appears. The UHD 600 has **no AV1
   hardware decode**; choose H.264/HEVC streams if a video still stutters.
 - **No Skip Intro button**: check `stremio-dm status` (injector running), seek into
   the intro, and confirm `stremio-dm doctor` is green. The title or episode may not
   have timestamps in IntroDB/AniSkip yet. After updating the files, reload the
-  Stremio page once so the newest userscript is installed.
+  Stremio page once so the newest userscript is installed. In the Linux separate
+  MPV window there is no button by design; the segment is skipped automatically
+  when timestamps are available.
 - **Skip timestamps are slightly off**: IntroDB data is community-contributed and
   usually refers to a specific release. Try a different release of the same
   episode; the button uses the player's actual position.
@@ -389,10 +426,14 @@ tail -n 50 ~/.local/state/stremio-dm/daemon.log
   different release/cut of an episode can have different intro timings. If there is
   no IntroDB entry and no AniSkip/MAL mapping, no button is shown.
 - Skip Intro only controls Stremio's player. If you use an external player, the
-  overlay is not available.
-- Native Qt Wayland can leave Stremio's embedded libmpv surface white on some
-  Intel/Mesa systems. The launcher uses XWayland on Wayland by default; a standalone
-  mpv/VLC player is a useful fallback if the embedded surface misbehaves.
+  overlay is not available. On the Linux QtWebEngine shell the segments are
+  auto-skipped in the separate MPV window; timestamps that arrive after a segment
+  has already ended cannot be skipped retroactively.
+- Some Mesa/QtWebEngine builds paint Stremio's transparent WebEngineView opaque
+  white over embedded libmpv, on both Wayland and XWayland. `stremio-dm` uses the
+  separate MPV window workaround on the Linux QtWebEngine shell instead of trying
+  to make the embedded surface transparent. The main Stremio window stays open
+  behind the video window, so download and navigation UI remain available.
 
 ## Security notes
 

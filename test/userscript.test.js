@@ -36,7 +36,7 @@ function createElement() {
   };
 }
 
-function createUserscriptHarness({ hash, webview }) {
+function createUserscriptHarness({ hash, webview, angular, localStorage }) {
   const sent = [];
   const listeners = [];
   const webviewListeners = [];
@@ -86,6 +86,8 @@ function createUserscriptHarness({ hash, webview }) {
     },
     chrome: webviewChannel ? { webview: webviewChannel } : undefined,
   };
+  if (angular) sandbox.angular = angular;
+  if (localStorage) sandbox.localStorage = localStorage;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
@@ -111,7 +113,7 @@ test('web skip context strips ?position= from the player route and uses the WebV
   const dm = harness.sandbox.__stremioDm;
 
   assert.ok(dm && dm.installed);
-  assert.equal(dm.version, '1.4.3');
+  assert.equal(dm.version, '1.5.0');
 
   // No React shell transport is available, so the WebView2 channel is used.
   assert.equal(dm.skip.getContext(), null);
@@ -154,4 +156,128 @@ test('web skip context strips ?position= from the player route and uses the WebV
   assert.equal(seek.id, 0);
   assert.equal(seek.type, 6);
   assert.deepEqual(seek.args, ['mpv-set-prop', ['time-pos', 42]]);
+});
+
+
+function createAngularHarness(options = {}) {
+  const calls = [];
+  const ipc = {
+    send(...args) {
+      calls.push(args);
+    },
+  };
+  const rootScope = { mpvSeparateWindow: false, hwDec: false };
+  const injector = {
+    get(name) {
+      if (name === 'ipc') return ipc;
+      if (name === '$rootScope') return rootScope;
+      if (name === '$state') return { current: { name: 'board' } };
+      throw new Error(`unexpected service ${name}`);
+    },
+  };
+  const angular = {
+    element() {
+      return {
+        injector() {
+          return injector;
+        },
+        scope() {
+          return null;
+        },
+      };
+    },
+  };
+  const storage = {};
+  const localStorage = {
+    getItem(key) {
+      return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null;
+    },
+    setItem(key, value) {
+      storage[key] = String(value);
+    },
+  };
+  const harness = createUserscriptHarness({
+    hash: '#/',
+    angular,
+    localStorage,
+    ...options,
+  });
+  return { ...harness, calls, ipc, rootScope, storage };
+}
+
+test('Linux legacy shell forces the separate MPV window and rewraps hwdec after initShellComm', () => {
+  const harness = createAngularHarness();
+  const dm = harness.sandbox.__stremioDm;
+
+  assert.equal(harness.rootScope.mpvSeparateWindow, true);
+  assert.equal(harness.rootScope.hwDec, true);
+  assert.equal(harness.storage.mpvSeparateWindow, 'true');
+  assert.equal(harness.storage.hwDec, 'true');
+  assert.equal(dm.__test.isSeparateWindowMode(), true);
+  assert.equal(harness.ipc.__sdmVaapiFix, true);
+
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const firstSend = harness.ipc.send;
+  harness.ipc.send('mpv-set-prop', ['hwdec', 'yes']);
+  assert.deepEqual(plain(harness.calls.at(-1)), ['mpv-set-prop', ['hwdec', 'vaapi']]);
+  assert.equal(harness.ipc.__sdmVaapiRewrites, 1);
+
+  // The shell calls window.initShellComm() after load, replacing ipc.send with
+  // the real Qt WebChannel transport. The next 300ms tick must re-wrap it.
+  const realSend = (...args) => harness.calls.push(args);
+  harness.ipc.send = realSend;
+  assert.equal(dm.hwdecFix(), true);
+  assert.notEqual(harness.ipc.send, realSend);
+  assert.notEqual(harness.ipc.send, firstSend);
+  harness.ipc.send('mpv-set-prop', ['hwdec', 'yes']);
+  assert.deepEqual(plain(harness.calls.at(-1)), ['mpv-set-prop', ['hwdec', 'vaapi']]);
+  assert.equal(harness.ipc.__sdmVaapiRewrites, 2);
+
+  // Already wrapped: no double wrapping.
+  const wrapped = harness.ipc.send;
+  dm.hwdecFix();
+  assert.equal(harness.ipc.send, wrapped);
+  harness.ipc.send('mpv-set-prop', ['hwdec', 'yes']);
+  assert.equal(harness.ipc.__sdmVaapiRewrites, 3);
+
+  harness.ipc.send('mpv-set-prop', ['volume', 90]);
+  assert.deepEqual(plain(harness.calls.at(-1)), ['mpv-set-prop', ['volume', 90]]);
+});
+
+test('separate-window auto-skip seeks to segment end, clamps credits, and debounces repeats', () => {
+  const harness = createAngularHarness();
+  const dm = harness.sandbox.__stremioDm;
+  let time = 82000;
+  let seekedTo = null;
+  const context = {
+    key: 'tt9054364|1|21|series||',
+    player: {
+      length: 1422088,
+      get time() {
+        return time;
+      },
+      set time(value) {
+        time = value;
+        seekedTo = value;
+      },
+    },
+  };
+
+  const intro = { type: 'intro', startMs: 80000, endMs: 110000 };
+  assert.equal(dm.__test.autoSkipSegment(intro, context), true);
+  assert.equal(time, 110250);
+  assert.equal(seekedTo, 110250);
+  assert.ok(dm.skip.state.suppressUntil > Date.now());
+
+  // A tick before playback settles must not seek repeatedly.
+  time = 82000;
+  seekedTo = null;
+  assert.equal(dm.__test.autoSkipSegment(intro, context), false);
+  assert.equal(time, 82000);
+  assert.equal(seekedTo, null);
+
+  time = 1395000;
+  const outro = { type: 'outro', startMs: 1380000, endMs: 1450000 };
+  assert.equal(dm.__test.autoSkipSegment(outro, context), true);
+  assert.equal(time, 1422088 - 500);
 });

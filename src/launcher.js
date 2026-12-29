@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 
@@ -661,10 +662,22 @@ async function launch({ config, logger, restart = false, restartIfNeeded = false
       // Fedora's free libva-intel-media-driver omits H.264/HEVC. If a full iHD
       // driver was installed for this user (e.g. extracted from RPM Fusion's
       // intel-media-driver), prefer it so Stremio/libmpv can hardware-decode.
+      // The packaged RPM Fusion install puts iHD_drv_video.so in dri-nonfree;
+      // libva searches that path, but naming the driver avoids the free one.
       const userVaapiDir = path.join(os.homedir(), '.local', 'lib', 'vaapi');
+      const systemIhdPaths = [
+        '/usr/lib64/dri-nonfree/iHD_drv_video.so',
+        '/usr/lib64/dri/iHD_drv_video.so',
+        '/usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so',
+        '/usr/lib/x86_64-linux-gnu/dri-nonfree/iHD_drv_video.so',
+        '/usr/lib/aarch64-linux-gnu/dri/iHD_drv_video.so',
+        '/usr/lib/dri/iHD_drv_video.so',
+      ];
       if (fs.existsSync(path.join(userVaapiDir, 'iHD_drv_video.so'))) {
         env.LIBVA_DRIVERS_PATH = userVaapiDir;
         env.LIBVA_DRIVER_NAME = 'iHD';
+      } else if (systemIhdPaths.some((candidate) => fs.existsSync(candidate))) {
+        env.LIBVA_DRIVER_NAME = env.LIBVA_DRIVER_NAME || 'iHD';
       }
     }
     delete env.WEBKIT_INSPECTOR_HTTP_SERVER;
